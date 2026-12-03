@@ -1,12 +1,49 @@
 use valk.io
 
-interface Collector {
-    fn write_text(out: ByteBuffer);
+/// Anything that can write Prometheus metrics into an `Encoder` during a scrape.
+///
+/// Built-in metrics (`Counter`, `Gauge`, `Histogram`) implement this interface; implement
+/// it on your own class and register it with `Registry.register` or `Registry.try_register`
+/// for dynamic metrics (for example, database pool or cache statistics).
++ interface Collector {
+    /// Writes this collector's metrics to `out`.
+    + fn collect(out: Encoder);
+}
+
+/// One labeled measurement returned by `gauge_fn_labeled` or `counter_fn_labeled`.
++ struct Sample {
+    /// Label values in the same order as the metric's label names.
+    + labels: Array[String]
+    /// Sample value.
+    + value: f64
+}
+
+class Registration {
+    collector: atomic Collector
+    names: Array[String]
+    reserved: Array[String]
 }
 
 class RegistryData {
-    collectors: Array[atomic Collector] (.{})
-    names: Array[String] (.{})
+    entries: Array[Registration] (.{})
+
+    fn find(name: String) ?Registration {
+        each this.entries as entry {
+            each entry.names as n {
+                if n == name : return entry
+            }
+        }
+        return null
+    }
+
+    fn has_collision(cand: String) bool {
+        each this.entries as entry {
+            each entry.reserved as r {
+                if r == cand : return true
+            }
+        }
+        return false
+    }
 }
 
 /// The registry that `metrics.counter`, `metrics.gauge`, `metrics.histogram` and the
@@ -17,7 +54,8 @@ class RegistryData {
 ///
 /// Most programs use the default registry through the module functions; a registry of
 /// your own keeps a separate set, for example per test. It is safe to use from any
-/// thread. Registering two metrics with the same name panics.
+/// thread. Registering two metrics with the same name panics (use `try_*` or
+/// `get_or_create_*` for fallible registration).
 + class Registry {
     data: atomic Lock[RegistryData]
 
@@ -28,28 +66,101 @@ class RegistryData {
     }
 
     /// Registers a counter; with `labels`, one series per combination of their values.
-    + fn counter(name: String, help: String, labels: local &[String] (Array[String]{})) atomic Counter {
-        let desc: atomic Desc = make_desc(name, help, "counter", labels)
+    ///
+    /// When `max_series` is non-zero, at most that many labeled series may exist at once.
+    + fn counter(name: String, help: String, labels: local &[String] (Array[String]{}), max_series: uint (0)) atomic Counter {
+        return this.try_counter(name, help, labels, max_series) ! panic(metrics_error_message(name, E))
+    }
+
+    /// Fallible version of `counter`; throws `MetricsError` instead of panicking.
+    + fn try_counter(name: String, help: String, labels: local &[String] (Array[String]{}), max_series: uint (0)) atomic Counter !MetricsError {
+        let desc: atomic Desc = make_desc_checked(name, help, "counter", labels, max_series) !>
         let c: atomic Counter = Counter { desc: desc, children: labels.length > 0 ? new_children[Counter]() : null }
-        this.add(c, .{ name })
+        this.add_entry(c, .{ name }, .{ name }) !>
         return c
     }
 
+    /// Returns the existing counter named `name`, or registers and returns a new one.
+    ///
+    /// Throws `.type_mismatch` if `name` is already registered as another metric type or
+    /// with different label names.
+    + fn get_or_create_counter(name: String, help: String, labels: local &[String] (Array[String]{}), max_series: uint (0)) atomic Counter !MetricsError {
+        let d = make_desc_checked(name, help, "counter", labels, max_series) !>
+        let names = Array[String]{ name }
+        lock this.data as reg {
+            let existing = reg.find(name)
+            if isset(existing) {
+                match existing.collector {
+                    Counter as c => {
+                        if labels_equal(c.desc.label_names, labels) : return c
+                        throw .type_mismatch
+                    }
+                    default => throw .type_mismatch
+                }
+            }
+            if reg.has_collision(name) : throw .duplicate_name
+            let desc: atomic Desc = d
+            let c: atomic Counter = Counter { desc: desc, children: labels.length > 0 ? new_children[Counter]() : null }
+            reg.entries.append(Registration { collector: c, names: names, reserved: names })
+            return c
+        }
+    }
+
     /// Registers a gauge; with `labels`, one series per combination of their values.
-    + fn gauge(name: String, help: String, labels: local &[String] (Array[String]{})) atomic Gauge {
-        let desc: atomic Desc = make_desc(name, help, "gauge", labels)
+    ///
+    /// When `max_series` is non-zero, at most that many labeled series may exist at once.
+    + fn gauge(name: String, help: String, labels: local &[String] (Array[String]{}), max_series: uint (0)) atomic Gauge {
+        return this.try_gauge(name, help, labels, max_series) ! panic(metrics_error_message(name, E))
+    }
+
+    /// Fallible version of `gauge`; throws `MetricsError` instead of panicking.
+    + fn try_gauge(name: String, help: String, labels: local &[String] (Array[String]{}), max_series: uint (0)) atomic Gauge !MetricsError {
+        let desc: atomic Desc = make_desc_checked(name, help, "gauge", labels, max_series) !>
         let g: atomic Gauge = Gauge { desc: desc, children: labels.length > 0 ? new_children[Gauge]() : null }
-        this.add(g, .{ name })
+        this.add_entry(g, .{ name }, .{ name }) !>
         return g
+    }
+
+    /// Returns the existing gauge named `name`, or registers and returns a new one.
+    ///
+    /// Throws `.type_mismatch` if `name` is already registered as another metric type or
+    /// with different label names.
+    + fn get_or_create_gauge(name: String, help: String, labels: local &[String] (Array[String]{}), max_series: uint (0)) atomic Gauge !MetricsError {
+        let d = make_desc_checked(name, help, "gauge", labels, max_series) !>
+        let names = Array[String]{ name }
+        lock this.data as reg {
+            let existing = reg.find(name)
+            if isset(existing) {
+                match existing.collector {
+                    Gauge as g => {
+                        if labels_equal(g.desc.label_names, labels) : return g
+                        throw .type_mismatch
+                    }
+                    default => throw .type_mismatch
+                }
+            }
+            if reg.has_collision(name) : throw .duplicate_name
+            let desc: atomic Desc = d
+            let g: atomic Gauge = Gauge { desc: desc, children: labels.length > 0 ? new_children[Gauge]() : null }
+            reg.entries.append(Registration { collector: g, names: names, reserved: names })
+            return g
+        }
     }
 
     /// Registers a histogram; with `labels`, one series per combination of their values.
     ///
     /// `buckets` are the upper bounds in increasing order, without `+Inf`, which is always
-    /// added; `DEFAULT_BUCKETS` when not given. See `linear_buckets` and `exponential_buckets`.
-    + fn histogram(name: String, help: String, labels: local &[String] (Array[String]{}), buckets: ?Array[f64] (null)) atomic Histogram {
-        let d = make_desc(name, help, "histogram", labels)
-        d.bounds = check_buckets(name, buckets ?? DEFAULT_BUCKETS)
+    /// added; `DEFAULT_BUCKETS` when not given. See `linear_buckets`, `exponential_buckets`
+    /// and `exponential_buckets_range`. When `max_series` is non-zero, at most that many
+    /// labeled series may exist at once.
+    + fn histogram(name: String, help: String, labels: local &[String] (Array[String]{}), buckets: ?Array[f64] (null), max_series: uint (0)) atomic Histogram {
+        return this.try_histogram(name, help, labels, buckets, max_series) ! panic(metrics_error_message(name, E))
+    }
+
+    /// Fallible version of `histogram`; throws `MetricsError` instead of panicking.
+    + fn try_histogram(name: String, help: String, labels: local &[String] (Array[String]{}), buckets: ?Array[f64] (null), max_series: uint (0)) atomic Histogram !MetricsError {
+        let d = make_desc_checked(name, help, "histogram", labels, max_series) !>
+        d.bounds = check_buckets_checked(buckets ?? DEFAULT_BUCKETS) !>
         each d.bounds as b : d.bound_texts.append(float_text(b))
         let count = d.bounds.length + 1
         let desc: atomic Desc = d
@@ -58,18 +169,59 @@ class RegistryData {
             children: labels.length > 0 ? new_children[Histogram]() : null
             counts: [u64]{ 0 x count }
         }
-        this.add(h, .{ name })
+        this.add_entry(h, .{ name }, histogram_reserved(name)) !>
         return h
+    }
+
+    /// Returns the existing histogram named `name`, or registers and returns a new one.
+    ///
+    /// Throws `.type_mismatch` if `name` is already registered as another metric type or
+    /// with different label names.
+    + fn get_or_create_histogram(name: String, help: String, labels: local &[String] (Array[String]{}), buckets: ?Array[f64] (null), max_series: uint (0)) atomic Histogram !MetricsError {
+        let d = make_desc_checked(name, help, "histogram", labels, max_series) !>
+        d.bounds = check_buckets_checked(buckets ?? DEFAULT_BUCKETS) !>
+        each d.bounds as b : d.bound_texts.append(float_text(b))
+        let count = d.bounds.length + 1
+        let names = Array[String]{ name }
+        let reserved = histogram_reserved(name)
+        lock this.data as reg {
+            let existing = reg.find(name)
+            if isset(existing) {
+                match existing.collector {
+                    Histogram as h => {
+                        if labels_equal(h.desc.label_names, labels) : return h
+                        throw .type_mismatch
+                    }
+                    default => throw .type_mismatch
+                }
+            }
+            each reserved as r {
+                if reg.has_collision(r) : throw .duplicate_name
+            }
+            let desc: atomic Desc = d
+            let h: atomic Histogram = Histogram {
+                desc: desc
+                children: labels.length > 0 ? new_children[Histogram]() : null
+                counts: [u64]{ 0 x count }
+            }
+            reg.entries.append(Registration { collector: h, names: names, reserved: reserved })
+            return h
+        }
     }
 
     /// Registers a gauge whose value `callback` returns each time the metrics are written.
     ///
-    /// The callback runs on the thread that writes the metrics, while the registry is
-    /// locked: keep it short and do not register metrics in it.
+    /// The callback runs on the thread that writes the metrics after the registry lock has
+    /// been released.
     + fn gauge_fn(name: String, help: String, callback: atomic fn()(f64)) {
-        let desc: atomic Desc = make_desc(name, help, "gauge", Array[String]{})
+        this.try_gauge_fn(name, help, callback) ! panic(metrics_error_message(name, E))
+    }
+
+    /// Fallible version of `gauge_fn`; throws `MetricsError` instead of panicking.
+    + fn try_gauge_fn(name: String, help: String, callback: atomic fn()(f64)) !MetricsError {
+        let desc: atomic Desc = make_desc_checked(name, help, "gauge", Array[String]{}) !>
         let f: atomic FnMetric = FnMetric { desc: desc, callback: callback }
-        this.add(f, .{ name })
+        this.add_entry(f, .{ name }, .{ name }) !>
     }
 
     /// Registers a counter whose value `callback` returns each time the metrics are
@@ -77,9 +229,104 @@ class RegistryData {
     ///
     /// The callback runs like the one of `gauge_fn`.
     + fn counter_fn(name: String, help: String, callback: atomic fn()(f64)) {
-        let desc: atomic Desc = make_desc(name, help, "counter", Array[String]{})
+        this.try_counter_fn(name, help, callback) ! panic(metrics_error_message(name, E))
+    }
+
+    /// Fallible version of `counter_fn`; throws `MetricsError` instead of panicking.
+    + fn try_counter_fn(name: String, help: String, callback: atomic fn()(f64)) !MetricsError {
+        let desc: atomic Desc = make_desc_checked(name, help, "counter", Array[String]{}) !>
         let f: atomic FnMetric = FnMetric { desc: desc, callback: callback }
-        this.add(f, .{ name })
+        this.add_entry(f, .{ name }, .{ name }) !>
+    }
+
+    /// Registers a labeled gauge whose samples `callback` returns on each scrape.
+    ///
+    /// Each `Sample.labels` must match `labels` in length; samples with the wrong length
+    /// are skipped.
+    + fn gauge_fn_labeled(name: String, help: String, labels: local &[String], callback: atomic fn()(Array[Sample])) {
+        this.try_gauge_fn_labeled(name, help, labels, callback) ! panic(metrics_error_message(name, E))
+    }
+
+    /// Fallible version of `gauge_fn_labeled`; throws `MetricsError` instead of panicking.
+    + fn try_gauge_fn_labeled(name: String, help: String, labels: local &[String], callback: atomic fn()(Array[Sample])) !MetricsError {
+        if labels.length == 0 : throw .missing_labels
+        let desc: atomic Desc = make_desc_checked(name, help, "gauge", labels) !>
+        let f: atomic LabeledFnMetric = LabeledFnMetric { desc: desc, callback: callback }
+        this.add_entry(f, .{ name }, .{ name }) !>
+    }
+
+    /// Registers a labeled counter whose samples `callback` returns on each scrape.
+    ///
+    /// Each `Sample.labels` must match `labels` in length; samples with the wrong length
+    /// are skipped.
+    + fn counter_fn_labeled(name: String, help: String, labels: local &[String], callback: atomic fn()(Array[Sample])) {
+        this.try_counter_fn_labeled(name, help, labels, callback) ! panic(metrics_error_message(name, E))
+    }
+
+    /// Fallible version of `counter_fn_labeled`; throws `MetricsError` instead of panicking.
+    + fn try_counter_fn_labeled(name: String, help: String, labels: local &[String], callback: atomic fn()(Array[Sample])) !MetricsError {
+        if labels.length == 0 : throw .missing_labels
+        let desc: atomic Desc = make_desc_checked(name, help, "counter", labels) !>
+        let f: atomic LabeledFnMetric = LabeledFnMetric { desc: desc, callback: callback }
+        this.add_entry(f, .{ name }, .{ name }) !>
+    }
+
+    /// Registers a custom `Collector` owning the given metric `names`.
+    ///
+    /// `collector` must be `atomic` (thread-safe) and implement `collect(out: Encoder)`.
+    /// Panics if `names` is empty, any name is invalid, or any name is already registered.
+    + fn register(collector: $T, names: local &[String]) {
+        this.try_register(collector, names) ! panic(metrics_error_message(names.length > 0 ? names[0] : "", E))
+    }
+
+    /// Fallible version of `register`; throws `MetricsError` instead of panicking.
+    + fn try_register(collector: $T, names: local &[String]) !MetricsError {
+        let cb: atomic fn(Encoder)() = fn(out: Encoder) {
+            collector.collect(out)
+        }
+        this.try_collect_fn(names, cb) !>
+    }
+
+    /// Registers a callback collector that writes directly to an `Encoder` on each scrape,
+    /// avoiding intermediate allocations.
+    + fn collect_fn(names: local &[String], callback: atomic fn(Encoder)()) {
+        this.try_collect_fn(names, callback) ! panic(metrics_error_message(names.length > 0 ? names[0] : "", E))
+    }
+
+    /// Fallible version of `collect_fn`; throws `MetricsError` instead of panicking.
+    + fn try_collect_fn(names: local &[String], callback: atomic fn(Encoder)()) !MetricsError {
+        if names.length == 0 : throw .missing_labels
+        each names as name, i {
+            if !valid_name(name, true) : throw .invalid_name
+            each names as other, j {
+                if j < i && name == other : throw .duplicate_name
+            }
+        }
+        let c: atomic CallbackCollector = CallbackCollector { callback: callback }
+        this.add_entry(c, names, names) !>
+    }
+
+    /// Removes the metric or collector that registered `name`, freeing its name(s) and
+    /// any reserved histogram suffixes. Returns `true` if found and removed.
+    + fn unregister(name: String) bool {
+        lock this.data as reg {
+            each reg.entries as entry, i {
+                each entry.names as n {
+                    if n == name {
+                        reg.entries.remove(i)
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+    }
+
+    /// Returns `true` if a metric named `name` is currently registered.
+    + fn has(name: String) bool {
+        lock this.data as reg {
+            return isset(reg.find(name))
+        }
     }
 
     /// Adds the standard process metrics: `process_cpu_seconds_total`,
@@ -87,57 +334,109 @@ class RegistryData {
     /// `process_virtual_memory_bytes`, `process_open_fds` and `process_max_fds`.
     + fn add_process_metrics() {
         let p: atomic ProcessMetrics = ProcessMetrics {}
-        this.add(p, PROCESS_NAMES)
+        this.add_entry(p, PROCESS_NAMES, PROCESS_NAMES) ! panic(metrics_error_message("process_cpu_seconds_total", E))
     }
 
-    /// Adds the memory of valk's garbage collector: `valk_gc_heap_bytes`, the bytes
-    /// held by the heap of all threads, and `valk_gc_heap_peak_bytes`, the most it held.
+    /// Adds Valk's garbage collector metrics: `valk_gc_heap_bytes`,
+    /// `valk_gc_heap_peak_bytes`, `valk_gc_shared_pause_last_seconds`, and
+    /// `valk_gc_shared_pause_max_seconds`.
     + fn add_gc_metrics() {
         let g: atomic GcMetrics = GcMetrics {}
-        this.add(g, .{ "valk_gc_heap_bytes", "valk_gc_heap_peak_bytes" })
+        this.add_entry(g, GC_NAMES, GC_NAMES) ! panic(metrics_error_message("valk_gc_heap_bytes", E))
     }
 
-    fn add(c: atomic Collector, names: local &[String]) {
-        lock this.data as d {
-            each names as name {
-                each d.names as n {
-                    if n == name : panic("A metric named " + name + " is already registered")
-                }
+    fn add_entry(c: atomic Collector, names: local &[String], reserved: local &[String]) !MetricsError {
+        let name_arr = Array[String].new(names.length)
+        each names as n : name_arr.append(n)
+        let res_arr = Array[String].new(reserved.length)
+        each reserved as r : res_arr.append(r)
+        lock this.data as reg {
+            each res_arr as r {
+                if reg.has_collision(r) : throw .duplicate_name
             }
-            each names as name : d.names.append(name)
-            d.collectors.append(c)
+            reg.entries.append(Registration { collector: c, names: name_arr, reserved: res_arr })
         }
     }
 
-    /// Writes every metric in the text exposition format 0.0.4.
-    + fn write(out: io.Writer) !io.IoError {
-        let text = this.text()
-        let done: uint = 0
-        while done < text.bytes {
-            let n = out.write(text.view(done)) !>
-            if n == 0 : throw .write
-            done += n
+    fn collect_into(enc: Encoder) {
+        let snapshot = Array[atomic Collector].new()
+        lock this.data as reg {
+            snapshot.increase_size(reg.entries.length)
+            each reg.entries as entry : snapshot.append(entry.collector)
         }
+        each snapshot as c {
+            match c {
+                Counter as m => m.collect(enc)
+                Gauge as m => m.collect(enc)
+                Histogram as m => m.collect(enc)
+                FnMetric as m => m.collect(enc)
+                LabeledFnMetric as m => m.collect(enc)
+                CallbackCollector as m => m.collect(enc)
+                ProcessMetrics as m => m.collect(enc)
+                GcMetrics as m => m.collect(enc)
+                default => {}
+            }
+        }
+    }
+
+    /// Appends every metric in the text exposition format 0.0.4 to `out` and returns the
+    /// number of bytes written.
+    ///
+    /// Reuse a `ByteBuffer` across scrapes by calling `out.clear()` beforehand to avoid
+    /// allocating on every scrape.
+    + fn write_buffer(out: ByteBuffer) uint {
+        let before = out.length
+        this.collect_into(Encoder.to_buffer(out))
+        return out.length - before
+    }
+
+    /// Streams every metric in the text exposition format 0.0.4 directly to `out`.
+    ///
+    /// When `out` is a `ByteBuffer`, writes directly into it; for any other `io.Writer`,
+    /// streams in small chunks without materializing the full output as a `String`.
+    + fn write(out: io.Writer) !io.IoError {
+        match out {
+            ByteBuffer as buf => {
+                this.write_buffer(buf)
+                return
+            }
+            default => {}
+        }
+        let enc = Encoder.to_writer(out)
+        this.collect_into(enc)
+        enc.finish() !>
     }
 
     /// Returns every metric in the text exposition format 0.0.4, in the order they were
     /// registered.
     + fn text() String {
         let out = ByteBuffer.new(4096)
-        lock this.data as d {
-            each d.collectors as c {
-                match c {
-                    Counter as m => m.write_text(out)
-                    Gauge as m => m.write_text(out)
-                    Histogram as m => m.write_text(out)
-                    FnMetric as m => m.write_text(out)
-                    ProcessMetrics as m => m.write_text(out)
-                    GcMetrics as m => m.write_text(out)
-                    default => {}
-                }
-            }
-        }
-        return out.to_string()
+        this.collect_into(Encoder.to_buffer(out))
+        return buffer_result(out)
+    }
+}
+
+fn histogram_reserved(name: String) Array[String] {
+    return Array[String]{
+        name
+        name + "_bucket"
+        name + "_sum"
+        name + "_count"
+    }
+}
+
+fn metrics_error_message(name: String, err: MetricsError) String {
+    return match err : String {
+        .invalid_name => "Invalid metric name: '" + name + "'"
+        .invalid_label => "Invalid label name for metric " + name
+        .invalid_buckets => "Invalid bucket bounds for histogram " + name
+        .duplicate_name => "A metric named " + name + " (or a conflicting histogram suffix) is already registered"
+        .type_mismatch => "Metric " + name + " is already registered with a different type or labels"
+        .missing_labels => "Missing required labels or names for metric " + name
+        .unexpected_labels => "Metric " + name + " does not accept with()"
+        .label_count_mismatch => "Wrong number of label values for metric " + name
+        .too_many_series => "Metric " + name + " reached its max_series limit"
+        .negative_counter => "A counter cannot decrease: " + name
     }
 }
 
@@ -154,26 +453,79 @@ class FnMetric is Collector {
     desc: atomic Desc
     callback: atomic fn()(f64)
 
-    fn write_text(out: ByteBuffer) {
+    + fn collect(out: Encoder) {
         let value = this.callback()
-        write_header(out, this.desc)
-        write_plain(out, this.desc.name, value)
+        out.write_header(this.desc)
+        out.write_plain(this.desc.name, value)
+    }
+}
+
+class LabeledFnMetric is Collector {
+    desc: atomic Desc
+    callback: atomic fn()(Array[Sample])
+
+    + fn collect(out: Encoder) {
+        let samples = this.callback()
+        out.write_header(this.desc)
+        let expected = this.desc.label_names.length
+        each samples as s {
+            if s.labels.length != expected : continue
+            out.write_sample(this.desc.name, "", this.desc, s.labels, "", "", s.value)
+        }
+    }
+}
+
+class CallbackCollector is Collector {
+    callback: atomic fn(Encoder)()
+
+    + fn collect(out: Encoder) {
+        this.callback(out)
     }
 }
 
 /// Registers a counter in the default registry; see `Registry.counter`.
-+ fn counter(name: String, help: String, labels: local &[String] (Array[String]{})) atomic Counter {
-    return default_registry.counter(name, help, labels)
++ fn counter(name: String, help: String, labels: local &[String] (Array[String]{}), max_series: uint (0)) atomic Counter {
+    return default_registry.counter(name, help, labels, max_series)
+}
+
+/// Fallible version of `counter` on the default registry; see `Registry.try_counter`.
++ fn try_counter(name: String, help: String, labels: local &[String] (Array[String]{}), max_series: uint (0)) atomic Counter !MetricsError {
+    return default_registry.try_counter(name, help, labels, max_series) !>
+}
+
+/// Returns or creates a counter in the default registry; see `Registry.get_or_create_counter`.
++ fn get_or_create_counter(name: String, help: String, labels: local &[String] (Array[String]{}), max_series: uint (0)) atomic Counter !MetricsError {
+    return default_registry.get_or_create_counter(name, help, labels, max_series) !>
 }
 
 /// Registers a gauge in the default registry; see `Registry.gauge`.
-+ fn gauge(name: String, help: String, labels: local &[String] (Array[String]{})) atomic Gauge {
-    return default_registry.gauge(name, help, labels)
++ fn gauge(name: String, help: String, labels: local &[String] (Array[String]{}), max_series: uint (0)) atomic Gauge {
+    return default_registry.gauge(name, help, labels, max_series)
+}
+
+/// Fallible version of `gauge` on the default registry; see `Registry.try_gauge`.
++ fn try_gauge(name: String, help: String, labels: local &[String] (Array[String]{}), max_series: uint (0)) atomic Gauge !MetricsError {
+    return default_registry.try_gauge(name, help, labels, max_series) !>
+}
+
+/// Returns or creates a gauge in the default registry; see `Registry.get_or_create_gauge`.
++ fn get_or_create_gauge(name: String, help: String, labels: local &[String] (Array[String]{}), max_series: uint (0)) atomic Gauge !MetricsError {
+    return default_registry.get_or_create_gauge(name, help, labels, max_series) !>
 }
 
 /// Registers a histogram in the default registry; see `Registry.histogram`.
-+ fn histogram(name: String, help: String, labels: local &[String] (Array[String]{}), buckets: ?Array[f64] (null)) atomic Histogram {
-    return default_registry.histogram(name, help, labels, buckets)
++ fn histogram(name: String, help: String, labels: local &[String] (Array[String]{}), buckets: ?Array[f64] (null), max_series: uint (0)) atomic Histogram {
+    return default_registry.histogram(name, help, labels, buckets, max_series)
+}
+
+/// Fallible version of `histogram` on the default registry; see `Registry.try_histogram`.
++ fn try_histogram(name: String, help: String, labels: local &[String] (Array[String]{}), buckets: ?Array[f64] (null), max_series: uint (0)) atomic Histogram !MetricsError {
+    return default_registry.try_histogram(name, help, labels, buckets, max_series) !>
+}
+
+/// Returns or creates a histogram in the default registry; see `Registry.get_or_create_histogram`.
++ fn get_or_create_histogram(name: String, help: String, labels: local &[String] (Array[String]{}), buckets: ?Array[f64] (null), max_series: uint (0)) atomic Histogram !MetricsError {
+    return default_registry.get_or_create_histogram(name, help, labels, buckets, max_series) !>
 }
 
 /// Registers a callback gauge in the default registry; see `Registry.gauge_fn`.
@@ -181,9 +533,69 @@ class FnMetric is Collector {
     default_registry.gauge_fn(name, help, callback)
 }
 
+/// Fallible version of `gauge_fn` on the default registry; see `Registry.try_gauge_fn`.
++ fn try_gauge_fn(name: String, help: String, callback: atomic fn()(f64)) !MetricsError {
+    default_registry.try_gauge_fn(name, help, callback) !>
+}
+
 /// Registers a callback counter in the default registry; see `Registry.counter_fn`.
 + fn counter_fn(name: String, help: String, callback: atomic fn()(f64)) {
     default_registry.counter_fn(name, help, callback)
+}
+
+/// Fallible version of `counter_fn` on the default registry; see `Registry.try_counter_fn`.
++ fn try_counter_fn(name: String, help: String, callback: atomic fn()(f64)) !MetricsError {
+    default_registry.try_counter_fn(name, help, callback) !>
+}
+
+/// Registers a labeled callback gauge in the default registry; see `Registry.gauge_fn_labeled`.
++ fn gauge_fn_labeled(name: String, help: String, labels: local &[String], callback: atomic fn()(Array[Sample])) {
+    default_registry.gauge_fn_labeled(name, help, labels, callback)
+}
+
+/// Fallible version of `gauge_fn_labeled` on the default registry; see `Registry.try_gauge_fn_labeled`.
++ fn try_gauge_fn_labeled(name: String, help: String, labels: local &[String], callback: atomic fn()(Array[Sample])) !MetricsError {
+    default_registry.try_gauge_fn_labeled(name, help, labels, callback) !>
+}
+
+/// Registers a labeled callback counter in the default registry; see `Registry.counter_fn_labeled`.
++ fn counter_fn_labeled(name: String, help: String, labels: local &[String], callback: atomic fn()(Array[Sample])) {
+    default_registry.counter_fn_labeled(name, help, labels, callback)
+}
+
+/// Fallible version of `counter_fn_labeled` on the default registry; see `Registry.try_counter_fn_labeled`.
++ fn try_counter_fn_labeled(name: String, help: String, labels: local &[String], callback: atomic fn()(Array[Sample])) !MetricsError {
+    default_registry.try_counter_fn_labeled(name, help, labels, callback) !>
+}
+
+/// Registers a custom `Collector` in the default registry; see `Registry.register`.
++ fn register(collector: $T, names: local &[String]) {
+    default_registry.register(collector, names)
+}
+
+/// Fallible version of `register` on the default registry; see `Registry.try_register`.
++ fn try_register(collector: $T, names: local &[String]) !MetricsError {
+    default_registry.try_register(collector, names) !>
+}
+
+/// Registers a callback collector in the default registry; see `Registry.collect_fn`.
++ fn collect_fn(names: local &[String], callback: atomic fn(Encoder)()) {
+    default_registry.collect_fn(names, callback)
+}
+
+/// Fallible version of `collect_fn` on the default registry; see `Registry.try_collect_fn`.
++ fn try_collect_fn(names: local &[String], callback: atomic fn(Encoder)()) !MetricsError {
+    default_registry.try_collect_fn(names, callback) !>
+}
+
+/// Removes a metric or collector from the default registry; see `Registry.unregister`.
++ fn unregister(name: String) bool {
+    return default_registry.unregister(name)
+}
+
+/// Returns `true` if `name` is registered in the default registry; see `Registry.has`.
++ fn has(name: String) bool {
+    return default_registry.has(name)
 }
 
 /// Adds the process metrics to the default registry; see `Registry.add_process_metrics`.
@@ -199,4 +611,14 @@ class FnMetric is Collector {
 /// Returns the metrics of the default registry in the text exposition format 0.0.4.
 + fn text() String {
     return default_registry.text()
+}
+
+/// Appends the metrics of the default registry to `out`; see `Registry.write_buffer`.
++ fn write_buffer(out: ByteBuffer) uint {
+    return default_registry.write_buffer(out)
+}
+
+/// Streams the metrics of the default registry to `out`; see `Registry.write`.
++ fn write(out: io.Writer) !io.IoError {
+    default_registry.write(out) !>
 }

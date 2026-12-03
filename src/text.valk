@@ -1,8 +1,155 @@
+use valk.io
 
 // The text exposition format, version 0.0.4
 
-fn write_header(out: ByteBuffer, desc: atomic Desc) {
-    write_help_type(out, desc.name, desc.help, desc.kind)
+value STREAM_CHUNK_SIZE (4096)
+
+/// Writes metrics in the Prometheus text exposition format 0.0.4.
+///
+/// Passed to `Collector.collect` and `Registry.collect_fn`. Escapes HELP text and label
+/// values automatically and formats NaN, `+Inf`, `-Inf`, floats and unsigned integers.
+/// When writing to an `io.Writer`, flushes in small chunks without materializing the
+/// full output as a `String`.
++ class Encoder {
+    - buf: ByteBuffer
+    - sink: ?io.Writer (null)
+    - err: ?io.IoError (null)
+
+    static fn to_buffer(buf: ByteBuffer) Encoder {
+        return Encoder { buf: buf }
+    }
+
+    static fn to_writer(sink: io.Writer) Encoder {
+        return Encoder { buf: ByteBuffer.new(STREAM_CHUNK_SIZE), sink: sink }
+    }
+
+    /// Writes `# HELP <name> <help>` and `# TYPE <name> <kind>` lines.
+    + fn header(name: String, help: String, kind: String) {
+        if isset(this.err) : return
+        write_help_type(this.buf, name, help, kind)
+        this.maybe_flush()
+    }
+
+    /// Writes one floating-point sample line, with optional label names and values.
+    ///
+    /// Panics when `label_names` and `label_values` do not have the same length.
+    + fn sample(name: String, value: f64, label_names: local &[String] (Array[String]{}), label_values: local &[String] (Array[String]{})) {
+        if isset(this.err) : return
+        if label_names.length != label_values.length : panic("Encoder.sample: label_names and label_values length mismatch")
+        write_sample_parts(this.buf, name, "", label_names, label_values, "", "")
+        write_value(this.buf, value)
+        this.buf.write_byte('\n')
+        this.maybe_flush()
+    }
+
+    /// Writes one unsigned integer sample line without float conversion, preserving exact
+    /// 64-bit precision.
+    ///
+    /// Panics when `label_names` and `label_values` do not have the same length.
+    + fn sample_u64(name: String, value: u64, label_names: local &[String] (Array[String]{}), label_values: local &[String] (Array[String]{})) {
+        if isset(this.err) : return
+        if label_names.length != label_values.length : panic("Encoder.sample_u64: label_names and label_values length mismatch")
+        write_sample_parts(this.buf, name, "", label_names, label_values, "", "")
+        write_u64(this.buf, value)
+        this.buf.write_byte('\n')
+        this.maybe_flush()
+    }
+
+    /// Writes `# HELP`, `# TYPE ... counter`, and one unlabeled float sample.
+    + fn counter(name: String, help: String, value: f64) {
+        this.header(name, help, "counter")
+        this.write_plain(name, value)
+    }
+
+    /// Writes `# HELP`, `# TYPE ... gauge`, and one unlabeled float sample.
+    + fn gauge(name: String, help: String, value: f64) {
+        this.header(name, help, "gauge")
+        this.write_plain(name, value)
+    }
+
+    /// Writes `# HELP`, `# TYPE ... counter`, and one unlabeled integer sample.
+    + fn counter_u64(name: String, help: String, value: u64) {
+        this.header(name, help, "counter")
+        this.write_plain_u64(name, value)
+    }
+
+    /// Writes `# HELP`, `# TYPE ... gauge`, and one unlabeled integer sample.
+    + fn gauge_u64(name: String, help: String, value: u64) {
+        this.header(name, help, "gauge")
+        this.write_plain_u64(name, value)
+    }
+
+    fn write_header(desc: atomic Desc) {
+        this.header(desc.name, desc.help, desc.kind)
+    }
+
+    fn write_plain(name: String, value: f64) {
+        if isset(this.err) : return
+        this.buf.write(name)
+        this.buf.write_byte(' ')
+        write_value(this.buf, value)
+        this.buf.write_byte('\n')
+        this.maybe_flush()
+    }
+
+    fn write_plain_u64(name: String, value: u64) {
+        if isset(this.err) : return
+        this.buf.write(name)
+        this.buf.write_byte(' ')
+        write_u64(this.buf, value)
+        this.buf.write_byte('\n')
+        this.maybe_flush()
+    }
+
+    fn write_sample(name: String, suffix: String, desc: atomic Desc, values: local &[String], extra_name: String, extra_value: String, value: f64) {
+        if isset(this.err) : return
+        write_sample_parts(this.buf, name, suffix, desc.label_names, values, extra_name, extra_value)
+        write_value(this.buf, value)
+        this.buf.write_byte('\n')
+        this.maybe_flush()
+    }
+
+    fn write_sample_u64(name: String, suffix: String, desc: atomic Desc, values: local &[String], extra_name: String, extra_value: String, value: u64) {
+        if isset(this.err) : return
+        write_sample_parts(this.buf, name, suffix, desc.label_names, values, extra_name, extra_value)
+        write_u64(this.buf, value)
+        this.buf.write_byte('\n')
+        this.maybe_flush()
+    }
+
+    fn maybe_flush() {
+        let sink = this.sink
+        if !isset(sink) : return
+        if this.buf.length < STREAM_CHUNK_SIZE : return
+        this.flush_to(sink)
+    }
+
+    fn flush_to(sink: io.Writer) {
+        if isset(this.err) : return
+        let view = this.buf.view(0, this.buf.length)
+        let done: uint = 0
+        while done < view.length {
+            let n = sink.write(view.view(done, view.length - done)) ! {
+                this.err = E
+                this.buf.clear()
+                return
+            }
+            if n == 0 || n > view.length - done {
+                this.err = io.IoError.write
+                this.buf.clear()
+                return
+            }
+            done += n
+        }
+        this.buf.clear()
+    }
+
+    fn finish() !io.IoError {
+        let sink = this.sink
+        if isset(sink) && this.buf.length > 0 : this.flush_to(sink)
+        let err = this.err
+        if isset(err) : throw err
+    }
 }
 
 fn write_help_type(out: ByteBuffer, name: String, help: String, kind: String) {
@@ -21,15 +168,15 @@ fn write_help_type(out: ByteBuffer, name: String, help: String, kind: String) {
     out.write_byte('\n')
 }
 
-// One line: `name_suffix{labels,extra="value"} 1`
-fn write_sample(out: ByteBuffer, name: String, suffix: String, desc: atomic Desc, values: local &[String], extra_name: String, extra_value: String, value: f64) {
+// Writes `name_suffix{labels,extra="value"} ` without the trailing value or newline
+fn write_sample_parts(out: ByteBuffer, name: String, suffix: String, label_names: local &[String], values: local &[String], extra_name: String, extra_value: String) {
     out.write(name)
     out.write(suffix)
     if values.length > 0 || extra_name.bytes > 0 {
         out.write_byte('{')
         each values as v, i {
             if i > 0 : out.write_byte(',')
-            write_label(out, desc.label_names[i], v)
+            write_label(out, label_names[i], v)
         }
         if extra_name.bytes > 0 {
             if values.length > 0 : out.write_byte(',')
@@ -38,8 +185,6 @@ fn write_sample(out: ByteBuffer, name: String, suffix: String, desc: atomic Desc
         out.write_byte('}')
     }
     out.write_byte(' ')
-    write_value(out, value)
-    out.write_byte('\n')
 }
 
 fn write_label(out: ByteBuffer, name: String, value: String) {
@@ -60,8 +205,34 @@ fn write_value(out: ByteBuffer, value: f64) {
     else : out.write_f64_ascii_shortest(value)
 }
 
+fn write_u64(out: ByteBuffer, value: u64) {
+    #if size_of(uint) == 8
+    out.write_uint_ascii(value.to(uint))
+    #else
+    if value == 0 {
+        out.write_byte('0')
+        return
+    }
+    let digits: [u8 x 20] = { 0... }
+    let i: uint = 20
+    let v = value
+    while v > 0 {
+        i--
+        digits[i] = ('0'.to(u64) + (v % 10)).to(u8)
+        v /= 10
+    }
+    let view: local &[u8] = &digits
+    out.write(view.view(i, 20 - i))
+    #end
+}
+
 fn float_text(value: f64) String {
     let out = ByteBuffer.new(24)
     write_value(out, value)
+    return out.to_string()
+}
+
+fn buffer_result(out: ByteBuffer) String {
+    if out.size <= out.length * 2 : return out.into_string()
     return out.to_string()
 }

@@ -53,3 +53,45 @@ test "Repeated lookups do not allocate" {
     assert(gc.gc.mem_new == before)
     assert(c.with(.{ "GET", "200" }).value() == 200001)
 }
+
+test "Concurrent scrapes while updating, registering, and removing series" {
+    let r = metrics.Registry.new()
+    let c = r.counter("conc_total", "Concurrent.", .{ "k" })
+    let threads = Array[thread.Thread[void]].new()
+
+    // Writer threads updating and rotating labels
+    each 0..2 as wi {
+        threads.append(thread.start(fn() {
+            each 0..500 as i {
+                let key = "k" + (i % 10).to_string()
+                c.with(.{ key }).inc()
+                if i % 50 == 0 : c.remove(.{ key })
+            }
+        }) !!)
+    }
+
+    // Dynamic registration/unregistration thread
+    threads.append(thread.start(fn() {
+        each 0..100 as i {
+            let name = "dyn_metric_" + i.to_string()
+            let g = r.gauge(name, "Dynamic.")
+            g.set(i.to(f64))
+            r.unregister(name)
+        }
+    }) !!)
+
+    // Concurrent scraping threads
+    each 0..2 as si {
+        threads.append(thread.start(fn() {
+            let buf = ByteBuffer.new(4096)
+            each 0..100 as i {
+                buf.clear()
+                let n = r.write_buffer(buf)
+                assert(n > 0)
+            }
+        }) !!)
+    }
+
+    each threads as t : t.await()
+    assert(r.text().contains("# TYPE conc_total counter\n"))
+}

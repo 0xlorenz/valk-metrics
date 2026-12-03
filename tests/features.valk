@@ -1,0 +1,473 @@
+use metrics
+use valk.io
+
+class ChunkCountingWriter is io.Writer {
+    buf: ByteBuffer (ByteBuffer.new(256))
+    writes: uint (0)
+    max_chunk: uint (0)
+    fail_after: uint (0)
+
+    + fn write(data: local &[u8]) uint !io.IoError {
+        if this.fail_after > 0 && this.writes >= this.fail_after : throw .write
+        this.writes++
+        if data.length > this.max_chunk : this.max_chunk = data.length
+        this.buf.write(data)
+        return data.length
+    }
+}
+
+class CustomPoolCollector is metrics.Collector {
+    active: u64 (0)
+    idle: u64 (0)
+
+    + fn collect(out: metrics.Encoder) {
+        out.header("pool_connections", "Database pool connections.", "gauge")
+        out.sample_u64("pool_connections", this.active, .{ "state" }, .{ "active" })
+        out.sample_u64("pool_connections", this.idle, .{ "state" }, .{ "idle" })
+    }
+}
+
+test "Counter add_u64 and exact 64-bit integer formatting" {
+    let r = metrics.Registry.new()
+    let c = r.counter("bytes_total", "Bytes transferred.")
+    // 2^53 + 1 cannot be represented exactly in f64
+    let big: u64 = 9007199254740993
+    c.add_u64(big)
+    let text = r.text()
+    assert(text.contains("bytes_total 9007199254740993\n"))
+
+    let c2 = r.counter("small_total", "Small.")
+    c2.add_u64(42)
+    c2.add_u64(8)
+    assert(c2.value() == 50)
+    assert(r.text().contains("small_total 50\n"))
+}
+
+test "Counter try_add errors and valid updates" {
+    let r = metrics.Registry.new()
+    let c = r.counter("try_add_total", "Try add.")
+    c.try_add(5) ! assert(false)
+    c.try_add(2.5) ! assert(false)
+    assert(c.value() == 7.5)
+
+    let neg_err = false
+    c.try_add(-1.0) ! {
+        neg_err = match E : bool {
+            .negative_counter => true
+            default => false
+        }
+    }
+    assert(neg_err)
+
+    let nan_err = false
+    c.try_add(0.0 / 0.0) ! {
+        nan_err = match E : bool {
+            .negative_counter => true
+            default => false
+        }
+    }
+    assert(nan_err)
+
+    let lc = r.counter("labeled_try_add_total", "Labeled.", .{ "k" })
+    let lbl_err = false
+    lc.try_add(1.0) ! {
+        lbl_err = match E : bool {
+            .missing_labels => true
+            default => false
+        }
+    }
+    assert(lbl_err)
+}
+
+test "try_with rejects child series, unlabeled metrics, and wrong label counts" {
+    let r = metrics.Registry.new()
+    let c = r.counter("req_total", "Req.", .{ "method" })
+    let child = c.try_with(.{ "GET" }) ! {
+        assert(false)
+        return
+    }
+    child.inc()
+
+    // Calling try_with on an already-labeled child series must fail (not hit cache or panic)
+    let child_err = false
+    child.try_with(.{ "GET" }) ! {
+        child_err = match E : bool {
+            .unexpected_labels => true
+            default => false
+        }
+    }
+    assert(child_err)
+
+    let child_err2 = false
+    child.try_with(.{ "POST" }) ! {
+        child_err2 = match E : bool {
+            .unexpected_labels => true
+            default => false
+        }
+    }
+    assert(child_err2)
+
+    // Calling try_with on an unlabeled metric must fail
+    let plain = r.gauge("plain_g", "Plain.")
+    let plain_err = false
+    plain.try_with(.{ "x" }) ! {
+        plain_err = match E : bool {
+            .unexpected_labels => true
+            default => false
+        }
+    }
+    assert(plain_err)
+
+    // Wrong label count must fail
+    let mismatch = false
+    c.try_with(.{ "GET", "extra" }) ! {
+        mismatch = match E : bool {
+            .label_count_mismatch => true
+            default => false
+        }
+    }
+    assert(mismatch)
+}
+
+test "Series remove, reset, and cache invalidation" {
+    let r = metrics.Registry.new()
+    let c = r.counter("jobs_total", "Jobs.", .{ "queue" })
+    let g = r.gauge("depth", "Depth.", .{ "queue" })
+    let h = r.histogram("dur_seconds", "Dur.", .{ "queue" }, .{ 1.0 })
+
+    c.with(.{ "mail" }).add_u64(5)
+    c.with(.{ "sms" }).add_u64(2)
+    assert(c.series_count() == 2)
+    assert(c.remove(.{ "mail" }))
+    assert(!c.remove(.{ "mail" }))
+    assert(c.series_count() == 1)
+    assert(!r.text().contains("queue=\"mail\""))
+    assert(r.text().contains("jobs_total{queue=\"sms\"} 2\n"))
+
+    // Re-acquiring removed series must create a fresh series at 0 (not return cached old one)
+    assert(c.with(.{ "mail" }).value() == 0)
+    c.with(.{ "mail" }).inc()
+    assert(c.with(.{ "mail" }).value() == 1)
+
+    c.reset()
+    assert(c.series_count() == 0)
+    assert(c.with(.{ "sms" }).value() == 0)
+
+    g.with(.{ "a" }).set(10)
+    g.with(.{ "b" }).set(20)
+    assert(g.remove(.{ "a" }))
+    assert(g.series_count() == 1)
+    assert(g.with(.{ "a" }).value() == 0)
+    g.reset()
+    assert(g.series_count() == 0)
+
+    h.with(.{ "a" }).observe(0.5)
+    assert(h.series_count() == 1)
+    assert(h.remove(.{ "a" }))
+    assert(h.series_count() == 0)
+    assert(h.with(.{ "a" }).count() == 0)
+    h.reset()
+    assert(h.series_count() == 0)
+
+    metrics.clear_thread_cache()
+    c.with(.{ "after_clear" }).inc()
+    assert(c.with(.{ "after_clear" }).value() == 1)
+}
+
+test "Cardinality cap max_series" {
+    let r = metrics.Registry.new()
+    let c = r.counter("capped_total", "Capped.", .{ "k" }, max_series: 2)
+    c.with(.{ "a" }).inc()
+    c.with(.{ "b" }).inc()
+    // Existing series still work
+    c.try_with(.{ "a" }) ! assert(false)
+
+    let capped = false
+    c.try_with(.{ "c" }) ! {
+        capped = match E : bool {
+            .too_many_series => true
+            default => false
+        }
+    }
+    assert(capped)
+
+    // Removing one frees a slot
+    assert(c.remove(.{ "a" }))
+    let s = c.try_with(.{ "c" }) ! {
+        assert(false)
+        return
+    }
+    s.inc()
+    assert(s.value() == 1)
+    assert(c.series_count() == 2)
+}
+
+test "Fallible registration, validation, and histogram suffix collisions" {
+    let r = metrics.Registry.new()
+
+    // Colon in metric name is valid
+    let recorded = r.try_counter("job:http_requests:rate5m", "Recording rule.") ! {
+        assert(false)
+        return
+    }
+    recorded.inc()
+    assert(r.text().contains("job:http_requests:rate5m 1\n"))
+
+    // Invalid names
+    let bad_name = false
+    r.try_counter("1bad", "Bad.") ! {
+        bad_name = match E : bool {
+            .invalid_name => true
+            default => false
+        }
+    }
+    assert(bad_name)
+
+    let empty_name = false
+    r.try_gauge("", "Empty.") ! {
+        empty_name = match E : bool {
+            .invalid_name => true
+            default => false
+        }
+    }
+    assert(empty_name)
+
+    // Invalid labels
+    let bad_lbl = false
+    r.try_counter("ok_name", "Ok.", .{ "__reserved" }) ! {
+        bad_lbl = match E : bool {
+            .invalid_label => true
+            default => false
+        }
+    }
+    assert(bad_lbl)
+
+    let dup_lbl = false
+    r.try_counter("ok_name2", "Ok.", .{ "a", "a" }) ! {
+        dup_lbl = match E : bool {
+            .invalid_label => true
+            default => false
+        }
+    }
+    assert(dup_lbl)
+
+    let le_lbl = false
+    r.try_histogram("ok_hist", "Ok.", .{ "le" }) ! {
+        le_lbl = match E : bool {
+            .invalid_label => true
+            default => false
+        }
+    }
+    assert(le_lbl)
+
+    // Invalid buckets: NaN, -Inf, non-increasing, trailing after +Inf
+    let b_nan = false
+    r.try_histogram("h1", "H.", buckets: .{ 1.0, 0.0 / 0.0 }) ! {
+        b_nan = match E : bool {
+            .invalid_buckets => true
+            default => false
+        }
+    }
+    assert(b_nan)
+
+    let b_ninf = false
+    r.try_histogram("h2", "H.", buckets: .{ -1.0 / 0.0, 1.0 }) ! {
+        b_ninf = match E : bool {
+            .invalid_buckets => true
+            default => false
+        }
+    }
+    assert(b_ninf)
+
+    let b_after_inf = false
+    r.try_histogram("h3", "H.", buckets: .{ 1.0, 1.0 / 0.0, 2.0 }) ! {
+        b_after_inf = match E : bool {
+            .invalid_buckets => true
+            default => false
+        }
+    }
+    assert(b_after_inf)
+
+    let b_after_inf_nan = false
+    r.try_histogram("h4", "H.", buckets: .{ 1.0, 1.0 / 0.0, 0.0 / 0.0 }) ! {
+        b_after_inf_nan = match E : bool {
+            .invalid_buckets => true
+            default => false
+        }
+    }
+    assert(b_after_inf_nan)
+
+    // Histogram suffix collision in both orders
+    r.try_histogram("req_dur", "Dur.") ! assert(false)
+    let col1 = false
+    r.try_counter("req_dur_sum", "Collides.") ! {
+        col1 = match E : bool {
+            .duplicate_name => true
+            default => false
+        }
+    }
+    assert(col1)
+    let col2 = false
+    r.try_gauge("req_dur_bucket", "Collides.") ! {
+        col2 = match E : bool {
+            .duplicate_name => true
+            default => false
+        }
+    }
+    assert(col2)
+    let col3 = false
+    r.try_counter("req_dur_count", "Collides.") ! {
+        col3 = match E : bool {
+            .duplicate_name => true
+            default => false
+        }
+    }
+    assert(col3)
+
+    // Reverse order: register foo_sum first, then histogram foo
+    r.try_counter("foo_sum", "Existing.") ! assert(false)
+    let col4 = false
+    r.try_histogram("foo", "Collides.") ! {
+        col4 = match E : bool {
+            .duplicate_name => true
+            default => false
+        }
+    }
+    assert(col4)
+
+    // Unregister frees histogram suffixes too
+    assert(r.has("req_dur"))
+    assert(r.unregister("req_dur"))
+    assert(!r.has("req_dur"))
+    assert(!r.unregister("req_dur"))
+    r.try_counter("req_dur_sum", "Now allowed.") ! assert(false)
+    assert(r.has("req_dur_sum"))
+}
+
+test "get_or_create reuses matching metrics and rejects mismatches" {
+    let r = metrics.Registry.new()
+    let c1 = r.get_or_create_counter("hits_total", "Hits.", .{ "path" }) ! {
+        assert(false)
+        return
+    }
+    c1.with(.{ "/" }).inc()
+    let c2 = r.get_or_create_counter("hits_total", "Hits.", .{ "path" }) ! {
+        assert(false)
+        return
+    }
+    c2.with(.{ "/" }).inc()
+    assert(c1.with(.{ "/" }).value() == 2)
+
+    // Wrong type -> type_mismatch
+    let wrong_type = false
+    r.get_or_create_gauge("hits_total", "Hits.", .{ "path" }) ! {
+        wrong_type = match E : bool {
+            .type_mismatch => true
+            default => false
+        }
+    }
+    assert(wrong_type)
+
+    // Wrong labels -> type_mismatch
+    let wrong_lbls = false
+    r.get_or_create_counter("hits_total", "Hits.", .{ "method" }) ! {
+        wrong_lbls = match E : bool {
+            .type_mismatch => true
+            default => false
+        }
+    }
+    assert(wrong_lbls)
+}
+
+test "Custom Collector, collect_fn, and labeled callbacks" {
+    let r = metrics.Registry.new()
+    let pool: atomic CustomPoolCollector = CustomPoolCollector { active: 3, idle: 7 }
+    r.register(pool, .{ "pool_connections" })
+
+    r.collect_fn(.{ "cache_items", "cache_hits_total" }, fn(out: metrics.Encoder) {
+        out.gauge_u64("cache_items", "Cached items.", 128)
+        out.counter_u64("cache_hits_total", "Cache hits.", 9001)
+    })
+
+    r.gauge_fn_labeled("worker_load", "Worker load.", .{ "worker" }, fn() Array[metrics.Sample] {
+        return Array[metrics.Sample]{
+            metrics.Sample { labels: .{ "w1" }, value: 0.25 }
+            metrics.Sample { labels: .{ "w2" }, value: 0.75 }
+            // Wrong label length is safely skipped
+            metrics.Sample { labels: .{ "bad", "extra" }, value: 99 }
+        }
+    })
+
+    let text = r.text()
+    assert(text.contains("pool_connections{state=\"active\"} 3\n"))
+    assert(text.contains("pool_connections{state=\"idle\"} 7\n"))
+    assert(text.contains("cache_items 128\n"))
+    assert(text.contains("cache_hits_total 9001\n"))
+    assert(text.contains("worker_load{worker=\"w1\"} 0.25\n"))
+    assert(text.contains("worker_load{worker=\"w2\"} 0.75\n"))
+    assert(!text.contains("bad"))
+
+    assert(r.unregister("pool_connections"))
+    assert(!r.text().contains("pool_connections"))
+}
+
+test "Callback accessing registry during scrape does not deadlock" {
+    let r = metrics.Registry.new()
+    r.gauge_fn("reentrant_check", "Checks registry inside callback.", fn() f64 {
+        return r.has("reentrant_check") ? 1.0 : 0.0
+    })
+    assert(r.text().contains("reentrant_check 1\n"))
+}
+
+test "Streaming write() and buffer-reusing write_buffer()" {
+    let r = metrics.Registry.new()
+    let c = r.counter("stream_series_total", "Many series for streaming.", .{ "id" })
+    each 0..300 as i : c.with(.{ "series_" + i.to_string() }).add_u64(i.to(u64))
+
+    let expected = r.text()
+    assert(expected.bytes > 10000)
+
+    // Streaming to a custom io.Writer flushes in bounded chunks
+    let w = ChunkCountingWriter {}
+    r.write(w) ! {
+        assert(false)
+        return
+    }
+    assert(w.writes > 1)
+    assert(w.buf.to_string() == expected)
+
+    // Writer error propagates cleanly
+    let failing = ChunkCountingWriter { fail_after: 1 }
+    let failed = false
+    r.write(failing) ! { failed = true }
+    assert(failed)
+
+    // Buffer-reusing API
+    let buf = ByteBuffer.new(4096)
+    let n1 = r.write_buffer(buf)
+    assert(n1 == expected.bytes)
+    assert(buf.to_string() == expected)
+    buf.clear()
+    let n2 = r.write_buffer(buf)
+    assert(n2 == expected.bytes)
+    assert(buf.to_string() == expected)
+}
+
+test "Module-level helpers on default registry" {
+    let c = metrics.counter("mod_test_total", "Module counter.")
+    c.add_u64(7)
+    assert(metrics.has("mod_test_total"))
+    assert(metrics.text().contains("mod_test_total 7\n"))
+
+    let buf = ByteBuffer.new()
+    let n = metrics.write_buffer(buf)
+    assert(n > 0)
+    assert(buf.to_string().contains("mod_test_total 7\n"))
+
+    let w = ChunkCountingWriter {}
+    metrics.write(w) ! assert(false)
+    assert(w.buf.to_string().contains("mod_test_total 7\n"))
+
+    assert(metrics.unregister("mod_test_total"))
+    assert(!metrics.has("mod_test_total"))
+}

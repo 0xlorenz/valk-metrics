@@ -1,0 +1,130 @@
+use valk.crypto
+use valk.http
+use valk.url
+
+/// Pushes all metrics of `registry` (the default registry when `null`) to a Prometheus
+/// Pushgateway at `base_url` under `job` and optional `grouping` labels, replacing any
+/// previously pushed metrics in that group (`PUT`).
+///
+/// Throws `PushError` on invalid `job`/label names, transport errors, or non-2xx HTTP
+/// responses.
++ fn push(
+    base_url: String,
+    job: String,
+    registry: ?atomic Registry (null),
+    grouping: ?Map[String] (null),
+    headers: ?http.Headers (null),
+    timeout_ms: uint (10000)
+) !PushError {
+    send_push("PUT", base_url, job, registry ?? default_registry, grouping, headers, timeout_ms) !>
+}
+
+/// Pushes all metrics of `registry` (the default registry when `null`) to a Prometheus
+/// Pushgateway at `base_url` under `job` and optional `grouping` labels, adding to or
+/// updating existing metrics in that group without deleting others (`POST`).
++ fn push_add(
+    base_url: String,
+    job: String,
+    registry: ?atomic Registry (null),
+    grouping: ?Map[String] (null),
+    headers: ?http.Headers (null),
+    timeout_ms: uint (10000)
+) !PushError {
+    send_push("POST", base_url, job, registry ?? default_registry, grouping, headers, timeout_ms) !>
+}
+
+/// Deletes the metric group for `job` and optional `grouping` labels from a Prometheus
+/// Pushgateway at `base_url` (`DELETE`).
++ fn delete_pushed(
+    base_url: String,
+    job: String,
+    grouping: ?Map[String] (null),
+    headers: ?http.Headers (null),
+    timeout_ms: uint (10000)
+) !PushError {
+    let target = build_push_url(base_url, job, grouping) !>
+    let opts = http.Options {
+        headers: copy_headers(headers)
+        timeout_ms: timeout_ms
+    }
+    let res = http.request("DELETE", target, opts) !>
+    if res.status < 200 || res.status >= 300 : throw .status(res.status.to(uint))
+}
+
+fn send_push(
+    method: String,
+    base_url: String,
+    job: String,
+    registry: atomic Registry,
+    grouping: ?Map[String],
+    headers: ?http.Headers,
+    timeout_ms: uint
+) !PushError {
+    let target = build_push_url(base_url, job, grouping) !>
+    let req_headers = copy_headers(headers) ?? http.Headers.new()
+    req_headers.set("Content-Type", CONTENT_TYPE)
+    let opts = http.Options {
+        body: registry.text()
+        headers: req_headers
+        timeout_ms: timeout_ms
+    }
+    let res = http.request(method, target, opts) !>
+    if res.status < 200 || res.status >= 300 : throw .status(res.status.to(uint))
+}
+
+fn copy_headers(headers: ?http.Headers) ?http.Headers {
+    if !isset(headers) : return null
+    let out = http.Headers.new()
+    each headers as value, name : out.append(name, value)
+    return out
+}
+
+fn build_push_url(base_url: String, job: String, grouping: ?Map[String]) String !PushError {
+    if job.bytes == 0 : throw .invalid_job
+    let out = ByteBuffer.new(base_url.bytes + job.bytes + 32)
+    let trimmed = base_url
+    while trimmed.bytes > 0 && trimmed[trimmed.bytes - 1] == '/' {
+        trimmed = trimmed.range(0, trimmed.bytes - 1)
+    }
+    out.write(trimmed)
+    out.write("/metrics")
+    append_grouping_segment(out, "job", job)
+    if isset(grouping) {
+        each grouping as value, name {
+            if !valid_name(name, false) || name.starts_with("__") : throw .invalid_label
+            append_grouping_segment(out, name, value)
+        }
+    }
+    return buffer_result(out)
+}
+
+// Pushgateway uses `/<name>@base64/<url-safe-base64>` when a value is empty or contains `/`
+fn append_grouping_segment(out: ByteBuffer, name: String, value: String) {
+    let needs_b64 = value.bytes == 0
+    if !needs_b64 {
+        each value.view() as ch {
+            if ch == '/' {
+                needs_b64 = true
+                break
+            }
+        }
+    }
+    out.write_byte('/')
+    out.write(name)
+    if needs_b64 {
+        out.write("@base64/")
+        if value.bytes == 0 {
+            out.write_byte('=')
+        } else {
+            let b64 = crypto.base64_encode(value)
+            each b64.view() as ch {
+                if ch == '+' : out.write_byte('-')
+                else if ch == '/' : out.write_byte('_')
+                else : out.write_byte(ch)
+            }
+        }
+    } else {
+        out.write_byte('/')
+        out.write(url.encode(value, url.Component.unreserved))
+    }
+}

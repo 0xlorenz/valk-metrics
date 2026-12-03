@@ -1,3 +1,4 @@
+use valk.compress
 use valk.http
 use valk.time
 
@@ -7,44 +8,131 @@ use valk.time
 /// Returns an HTTP handler that answers with the metrics of `registry`, the default
 /// registry when not given.
 ///
+/// When `gzip` is `true` (the default) and the client sends `Accept-Encoding: gzip`, the
+/// response body is gzip-compressed with `Content-Encoding: gzip`.
+///
 /// ```valk
 /// router.add("GET", "/metrics", metrics.handler())
 /// ```
-+ fn handler(registry: ?atomic Registry (null)) atomic fn(http.Request)(http.Response) {
++ fn handler(registry: ?atomic Registry (null), gzip: bool (true)) atomic fn(http.Request)(http.Response) {
     let r = registry ?? default_registry
     return fn(req: http.Request) http.Response {
-        return http.Response.new(r.text(), 200, CONTENT_TYPE)
+        return metrics_response(r, req, gzip)
     }
 }
 
-/// Returns a middleware for `http.Server.add_middleware` that counts every request and
-/// times it, by method and status code, and answers `GET <path>` with the metrics.
+/// Returns a middleware for `http.Server.add_middleware` that counts every request,
+/// tracks in-flight requests, times each request by method and status code (and optional
+/// `route` label), and answers `GET`/`HEAD <path>` with the metrics.
 ///
-/// It registers `http_requests_total`, a counter, and `http_request_duration_seconds`, a
-/// histogram with `buckets` (`DEFAULT_BUCKETS` when not given), both with the labels
-/// `method` and `status`, in `registry` (the default registry when not given). Requests
-/// for `path` are not counted; an empty `path` serves no metrics.
+/// It registers (or reuses if already present) `<prefix>http_requests_total` (counter),
+/// `<prefix>http_request_duration_seconds` (histogram with `buckets`, `DEFAULT_BUCKETS`
+/// when not given), and `<prefix>http_requests_in_flight` (gauge) in `registry` (the
+/// default registry when not given). Requests for `path` are not counted; an empty `path`
+/// serves no metrics.
+///
+/// Pass `route` to attach a bounded route label (for example, a normalized route pattern
+/// rather than a raw path with user IDs) as the `route` label. When `gzip` is `true` (the
+/// default), responses to `path` negotiate gzip encoding via `Accept-Encoding`.
 ///
 /// ```valk
 /// server.add_middleware(metrics.middleware())
 /// ```
-+ fn middleware(registry: ?atomic Registry (null), path: String ("/metrics"), buckets: ?Array[f64] (null)) atomic fn(http.Request, atomic fn(http.Request)(http.Response))(http.Response) {
++ fn middleware(
+    registry: ?atomic Registry (null),
+    path: String ("/metrics"),
+    buckets: ?Array[f64] (null),
+    gzip: bool (true),
+    prefix: String (""),
+    route: ?atomic fn(http.Request)(String) (null)
+) atomic fn(http.Request, atomic fn(http.Request)(http.Response))(http.Response) {
     let r = registry ?? default_registry
-    let requests = r.counter("http_requests_total", "HTTP requests answered, by method and status code.", .{ "method", "status" })
-    let durations = r.histogram("http_request_duration_seconds", "Time spent answering HTTP requests, by method and status code.", .{ "method", "status" }, buckets)
+    let labels = isset(route) ? Array[String]{ "method", "status", "route" } : Array[String]{ "method", "status" }
+    let req_name = prefix + "http_requests_total"
+    let dur_name = prefix + "http_request_duration_seconds"
+    let flt_name = prefix + "http_requests_in_flight"
+    let requests = r.get_or_create_counter(req_name, "HTTP requests answered, by method and status code.", labels) ! panic(metrics_error_message(req_name, E))
+    let durations = r.get_or_create_histogram(dur_name, "Time spent answering HTTP requests, by method and status code.", labels, buckets) ! panic(metrics_error_message(dur_name, E))
+    let in_flight = r.get_or_create_gauge(flt_name, "Current number of HTTP requests being served.") ! panic(metrics_error_message(flt_name, E))
     let serve: atomic String = path
     return fn(req: http.Request, next: atomic fn(http.Request)(http.Response)) http.Response {
         if serve.bytes > 0 && req.path == serve && (req.method == "GET" || req.method == "HEAD") {
-            return http.Response.new(r.text(), 200, CONTENT_TYPE)
+            return metrics_response(r, req, gzip)
         }
+        in_flight.inc()
         let start = time.mono_ns()
         let res = next(req)
+        in_flight.dec()
         let method = method_label(req.method)
         let status = status_label(res.status)
-        requests.with(.{ method, status }).inc()
-        durations.with(.{ method, status }).observe_since(start)
+        if isset(route) {
+            let rlabel = route(req)
+            requests.with(.{ method, status, rlabel }).inc()
+            durations.with(.{ method, status, rlabel }).observe_since(start)
+        } else {
+            requests.with(.{ method, status }).inc()
+            durations.with(.{ method, status }).observe_since(start)
+        }
         return res
     }
+}
+
+fn metrics_response(r: atomic Registry, req: http.Request, gzip: bool) http.Response {
+    let buf = ByteBuffer.new(4096)
+    r.write_buffer(buf)
+    if gzip {
+        let ae = req.header("accept-encoding") !? ""
+        if accepts_gzip(ae) {
+            let compressed = compress.gzip(buf.view(0, buf.length))
+            let res = http.Response.new(compressed, 200, CONTENT_TYPE)
+            res.set_header("Content-Encoding", "gzip")
+            res.set_header("Vary", "Accept-Encoding")
+            return res
+        }
+        let res = http.Response.new(buffer_result(buf), 200, CONTENT_TYPE)
+        res.set_header("Vary", "Accept-Encoding")
+        return res
+    }
+    return http.Response.new(buffer_result(buf), 200, CONTENT_TYPE)
+}
+
+// Parses an RFC 9110 Accept-Encoding header to decide whether gzip is acceptable.
+fn accepts_gzip(header: String) bool {
+    if header.bytes == 0 : return false
+    let gzip_seen = false
+    let gzip_q: f64 = 0
+    let star_seen = false
+    let star_q: f64 = 0
+    each header.split(",") as raw_item {
+        let item = raw_item.trim()
+        if item.bytes == 0 : continue
+        let parts = item.split(";")
+        let coding = parts[0].trim().lower()
+        let q: f64 = 1.0
+        let i: uint = 1
+        while i < parts.length {
+            let param = parts[i].trim()
+            if param.bytes >= 2 && (param[0] == 'q' || param[0] == 'Q') {
+                let rest = param.range(1, param.bytes - 1).trim()
+                if rest.starts_with("=") {
+                    let qval = rest.range(1, rest.bytes - 1).trim().to_float() !? -1.0
+                    if qval >= 0.0 && qval <= 1.0 : q = qval
+                    else : q = 0.0
+                }
+            }
+            i++
+        }
+        if coding == "gzip" || coding == "x-gzip" {
+            gzip_seen = true
+            if q > gzip_q : gzip_q = q
+        } else if coding == "*" {
+            star_seen = true
+            if q > star_q : star_q = q
+        }
+    }
+    if gzip_seen : return gzip_q > 0.0
+    if star_seen : return star_q > 0.0
+    return false
 }
 
 // A fixed set, so clients cannot make a series per made-up method

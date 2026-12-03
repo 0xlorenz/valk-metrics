@@ -17,6 +17,7 @@ global counter_cache: HashMap[uint, atomic Counter] (.{})
     desc: atomic Desc
     children: ?atomic Lock[Children[Counter]] (null)
     labels: &[String] ([String]{})
+    removed: u8 (0)
     // Keeps the values that every thread updates off the cache line of the fields above
     pad: [u64 x 8] (@undefined)
     ints: u64 (0)
@@ -29,7 +30,15 @@ global counter_cache: HashMap[uint, atomic Counter] (.{})
         atomic(this.ints + 1)
     }
 
-    /// Adds `amount`, which may not be negative.
+    /// Adds `amount` directly on the atomic integer fast path without float conversion.
+    ///
+    /// Prefer this for high-frequency byte or item counters.
+    + fn add_u64(amount: u64) {
+        if isset(this.children) : no_labels(this.desc)
+        atomic(this.ints + amount)
+    }
+
+    /// Adds `amount`, which may not be negative or NaN.
     + fn add(amount: f64) {
         if isset(this.children) : no_labels(this.desc)
         if !(amount >= 0) : panic("A counter cannot decrease: " + this.desc.name)
@@ -43,8 +52,24 @@ global counter_cache: HashMap[uint, atomic Counter] (.{})
         atomic(this.floats + amount)
     }
 
+    /// Fallible version of `add`; throws `.missing_labels` on a labeled parent metric or
+    /// `.negative_counter` when `amount` is negative or NaN.
+    + fn try_add(amount: f64) !MetricsError {
+        if isset(this.children) : throw .missing_labels
+        if !(amount >= 0) : throw .negative_counter
+        if amount < 9007199254740992.0 {
+            let whole = amount.to(u64)
+            if whole.to(f64) == amount {
+                atomic(this.ints + whole)
+                return
+            }
+        }
+        atomic(this.floats + amount)
+    }
+
     /// Returns the current value.
     + fn value() f64 {
+        if isset(this.children) : no_labels(this.desc)
         return this.ints.to(f64) + this.floats
     }
 
@@ -52,26 +77,70 @@ global counter_cache: HashMap[uint, atomic Counter] (.{})
     /// creates it on first use.
     ///
     /// A repeated call does not allocate; keep the result to skip the lookup altogether.
-    /// Panics when the number of values does not match the label names.
+    /// Panics when called on an unlabeled metric or child series, when the number of
+    /// values does not match the label names, or when `max_series` is exceeded.
     + fn with(values: local &[String]) atomic Counter {
         return find_child[Counter](counter_cache, this.children, this.desc, values)
+    }
+
+    /// Fallible version of `with`; throws `MetricsError` instead of panicking.
+    + fn try_with(values: local &[String]) atomic Counter !MetricsError {
+        return try_find_child[Counter](counter_cache, this.children, this.desc, values) !>
+    }
+
+    /// Removes the labeled series for `values`, returning `true` if it existed.
+    ///
+    /// Invalidates cached lookups on all threads. Panics on an unlabeled metric, a child
+    /// series, or a label count mismatch.
+    + fn remove(values: local &[String]) bool {
+        return remove_child[Counter](counter_cache, this.children, this.desc, values)
+    }
+
+    /// Removes all labeled series from this metric, freeing their memory and cardinality
+    /// slots. Panics on an unlabeled metric or a child series.
+    + fn reset() {
+        reset_children[Counter](counter_cache, this.children, this.desc)
+    }
+
+    /// Returns the number of active series (1 for an unlabeled counter or child series).
+    + fn series_count() uint {
+        return count_series[Counter](this.children)
+    }
+
+    fn is_removed() bool {
+        return atomic_load(this.removed) != 0
+    }
+
+    fn mark_removed() {
+        atomic_store(this.removed, 1)
     }
 
     static fn new_child(desc: atomic Desc, labels: &[String]) Counter {
         return Counter { desc: desc, labels: labels }
     }
 
-    fn write_text(out: ByteBuffer) {
-        write_header(out, this.desc)
+    /// Writes this counter and all of its series to `out`.
+    + fn collect(out: Encoder) {
+        out.write_header(this.desc)
         let children = this.children
         if !isset(children) {
-            write_sample(out, this.desc.name, "", this.desc, this.labels, "", "", this.value())
+            this.write_series(out)
             return
         }
+        let list = Array[atomic Counter].new()
         lock children as c {
-            each c.list as child {
-                write_sample(out, this.desc.name, "", this.desc, child.labels, "", "", child.value())
-            }
+            list.increase_size(c.list.length)
+            each c.list as child : list.append(child)
+        }
+        each list as child : child.write_series(out)
+    }
+
+    fn write_series(out: Encoder) {
+        let f = this.floats
+        if f == 0 {
+            out.write_sample_u64(this.desc.name, "", this.desc, this.labels, "", "", this.ints)
+        } else {
+            out.write_sample(this.desc.name, "", this.desc, this.labels, "", "", this.ints.to(f64) + f)
         }
     }
 }

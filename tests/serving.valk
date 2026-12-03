@@ -1,4 +1,5 @@
 use metrics
+use valk.compress
 use valk.http
 use valk.time
 use valk.fs
@@ -62,6 +63,8 @@ test "Process and GC metrics" {
     assert(text.contains("# TYPE process_start_time_seconds gauge\n"))
     assert(text.contains("# TYPE valk_gc_heap_bytes gauge\n"))
     assert(text.contains("# TYPE valk_gc_heap_peak_bytes gauge\n"))
+    assert(text.contains("# TYPE valk_gc_shared_pause_last_seconds gauge\n"))
+    assert(text.contains("# TYPE valk_gc_shared_pause_max_seconds gauge\n"))
     #if OS == "linux"
     assert(text.contains("# TYPE process_cpu_seconds_total counter\n"))
     assert(text.contains("process_resident_memory_bytes "))
@@ -107,4 +110,198 @@ test "Sample for the format check" {
     fs.create_dir_all("./tests/tmp") !!
     fs.write("./tests/tmp/sample.prom", r.text()) !!
     assert(true)
+}
+
+test "Gzip content negotiation and HEAD on handler" {
+    let r = metrics.Registry.new()
+    let c = r.counter("gz_total", "Compressed counter.", .{ "k" })
+    each 0..20 as i : c.with(.{ "v" + i.to_string() }).add_u64(i.to(u64))
+    let expected = r.text()
+
+    let server = http.Server.new("127.0.0.1", 19783, metrics.handler(r))
+    let running = co server.start(1)
+    time.sleep_ms(20)
+
+    // Explicit raw Accept-Encoding: gzip (disable client auto-decompress to inspect wire response)
+    let gz_headers = http.Headers.new()
+    gz_headers.set("Accept-Encoding", "br, gzip;q=0.8")
+    let gz_res = http.get("http://127.0.0.1:19783/metrics", http.Options { headers: gz_headers, decompress: false }) !!
+    assert(gz_res.status == 200)
+    assert((gz_res.headers.get("content-encoding") !? "") == "gzip")
+    assert((gz_res.headers.get("vary") !? "") == "Accept-Encoding")
+    assert(gz_res.body.bytes < expected.bytes)
+    let plain = compress.gunzip(gz_res.body) !!
+    assert(plain == expected)
+
+    // Explicit gzip;q=0 must NOT compress
+    let no_gz_headers = http.Headers.new()
+    no_gz_headers.set("Accept-Encoding", "gzip;q=0, identity")
+    let no_gz_res = http.get("http://127.0.0.1:19783/metrics", http.Options { headers: no_gz_headers, decompress: false }) !!
+    assert(no_gz_res.status == 200)
+    assert((no_gz_res.headers.get("content-encoding") !? "") == "")
+    assert(no_gz_res.body == expected)
+
+    // HEAD request returns 200 with empty body
+    let head_res = http.head("http://127.0.0.1:19783/metrics") !!
+    assert(head_res.status == 200)
+    assert(head_res.body == "")
+
+    server.shutdown()
+    await running !!
+
+    // gzip: false disables compression even when Accept-Encoding: gzip is sent
+    let server2 = http.Server.new("127.0.0.1", 19784, metrics.handler(r, gzip: false))
+    let running2 = co server2.start(1)
+    time.sleep_ms(20)
+    let raw_headers = http.Headers.new()
+    raw_headers.set("Accept-Encoding", "gzip")
+    let res2 = http.get("http://127.0.0.1:19784/metrics", http.Options { headers: raw_headers, decompress: false }) !!
+    assert((res2.headers.get("content-encoding") !? "") == "")
+    assert(res2.body == expected)
+    server2.shutdown()
+    await running2 !!
+}
+
+test "Middleware prefix, route label, custom path, empty path, in-flight, and re-attach" {
+    let r = metrics.Registry.new()
+    let route_fn: atomic fn(http.Request)(String) = fn(req: http.Request) String {
+        if req.path.starts_with("/users/") : return "/users/:id"
+        return req.path
+    }
+    let mw1 = metrics.middleware(r, path: "/prom", buckets: .{ 0.1, 1.0 }, prefix: "api_", route: route_fn)
+    // Attaching a second middleware with same prefix & route to same registry must reuse metrics
+    let mw2 = metrics.middleware(r, path: "", buckets: .{ 0.1, 1.0 }, prefix: "api_", route: route_fn)
+
+    let server = http.Server.new("127.0.0.1", 19785, fn(req: http.Request) http.Response {
+        if req.path == "/slow" : time.sleep_ms(60)
+        return http.Response.text("ok")
+    })
+    server.add_middleware(mw1)
+    let running = co server.start(2)
+    time.sleep_ms(20)
+
+    http.get("http://127.0.0.1:19785/users/123") !!
+    http.get("http://127.0.0.1:19785/users/456") !!
+
+    // Fire a slow request and scrape while it is in flight
+    let slow = co http.get("http://127.0.0.1:19785/slow")
+    time.sleep_ms(20)
+    let during = http.get("http://127.0.0.1:19785/prom") !!
+    assert(during.body.contains("api_http_requests_in_flight 1\n"))
+    await slow !!
+
+    let after = http.get("http://127.0.0.1:19785/prom") !!
+    assert(after.body.contains("api_http_requests_in_flight 0\n"))
+    assert(after.body.contains("api_http_requests_total{method=\"GET\",status=\"200\",route=\"/users/:id\"} 2\n"))
+    assert(after.body.contains("api_http_request_duration_seconds_bucket{method=\"GET\",status=\"200\",route=\"/users/:id\",le=\"0.1\"}"))
+
+    server.shutdown()
+    await running !!
+
+    // Server with empty path passes /metrics through to app handler
+    let server2 = http.Server.new("127.0.0.1", 19786, fn(req: http.Request) http.Response {
+        return http.Response.text("app:" + req.path)
+    })
+    server2.add_middleware(mw2)
+    let running2 = co server2.start(1)
+    time.sleep_ms(20)
+    let passthrough = http.get("http://127.0.0.1:19786/metrics") !!
+    assert(passthrough.body == "app:/metrics")
+    server2.shutdown()
+    await running2 !!
+}
+
+class PushCapture {
+    method: String ("")
+    path: String ("")
+    body: String ("")
+    content_type: String ("")
+    auth: String ("")
+}
+
+test "Pushgateway push, push_add, delete_pushed, and error handling" {
+    let cap: atomic Lock[PushCapture] = Lock[PushCapture].new(PushCapture {}) !!
+    let server = http.Server.new("127.0.0.1", 19787, fn(req: http.Request) http.Response {
+        if req.path.contains("fail_job") : return http.Response.text("bad", 500)
+        lock cap as c {
+            c.method = req.method
+            c.path = req.path
+            c.body = req.body
+            c.content_type = req.header("content-type") !? ""
+            c.auth = req.header("authorization") !? ""
+        }
+        return http.Response.empty(200)
+    })
+    let running = co server.start(1)
+    time.sleep_ms(20)
+
+    let r = metrics.Registry.new()
+    r.counter("batch_items_total", "Items processed.").add_u64(15)
+
+    let grouping = Map[String]{
+        "instance" => "worker-1"
+        "region" => "eu/west"
+        "empty" => ""
+    }
+    let hdrs = http.Headers.new()
+    hdrs.set("Authorization", "Bearer secret")
+
+    metrics.push("http://127.0.0.1:19787/", "nightly_job", r, grouping, hdrs) ! {
+        assert(false)
+        return
+    }
+    lock cap as c {
+        assert(c.method == "PUT")
+        assert(c.path.starts_with("/metrics/job/nightly_job"))
+        assert(c.path.contains("/instance/worker-1"))
+        assert(c.path.contains("/region@base64/"))
+        assert(c.path.contains("/empty@base64/="))
+        assert(c.content_type == metrics.CONTENT_TYPE)
+        assert(c.auth == "Bearer secret")
+        assert(c.body.contains("batch_items_total 15\n"))
+    }
+
+    metrics.push_add("http://127.0.0.1:19787", "nightly_job", r) ! assert(false)
+    lock cap as c {
+        assert(c.method == "POST")
+        assert(c.path == "/metrics/job/nightly_job")
+    }
+
+    metrics.delete_pushed("http://127.0.0.1:19787", "nightly_job") ! assert(false)
+    lock cap as c {
+        assert(c.method == "DELETE")
+        assert(c.path == "/metrics/job/nightly_job")
+    }
+
+    // Non-2xx status throws .status(code)
+    let got_500 = false
+    metrics.push("http://127.0.0.1:19787", "fail_job", r) ! {
+        got_500 = match E : bool {
+            .status(code) => code == 500
+            default => false
+        }
+    }
+    assert(got_500)
+
+    // Invalid job / label
+    let bad_job = false
+    metrics.push("http://127.0.0.1:19787", "", r) ! {
+        bad_job = match E : bool {
+            .invalid_job => true
+            default => false
+        }
+    }
+    assert(bad_job)
+
+    let bad_label = false
+    metrics.push("http://127.0.0.1:19787", "ok_job", r, Map[String]{ "__bad" => "x" }) ! {
+        bad_label = match E : bool {
+            .invalid_label => true
+            default => false
+        }
+    }
+    assert(bad_label)
+
+    server.shutdown()
+    await running !!
 }

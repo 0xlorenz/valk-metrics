@@ -1,10 +1,15 @@
 
+// Maximum cached series per thread per metric type; keeps per-thread memory bounded
+// even when dynamic label values churn or temporary registries are discarded.
+value THREAD_CACHE_MAX (4096)
+
 // What all series of one metric share
 class Desc {
     name: String
     help: String
     kind: String
     label_names: Array[String]
+    max_series: uint (0)
     id: uint (atomic(next_desc_id + 1))
     // Histograms: the upper bounds, without +Inf
     bounds: Array[f64] (.{})
@@ -21,30 +26,129 @@ class Children[T] {
 shared next_desc_id: uint (0)
 
 // Finds or creates the series for `values`. Each thread keeps the series it used in
-// `cache`, so a repeated lookup takes no lock
+// `cache`, so a repeated lookup takes no lock.
 fn find_child[T](cache: HashMap[uint, atomic T], children: ?atomic Lock[Children[T]], desc: atomic Desc, values: local &[String]) atomic T {
+    if !isset(children) {
+        if desc.label_names.length == 0 : panic("Metric " + desc.name + " has no labels, use it without with()")
+        panic("Series of " + desc.name + " already has labels, call with() on the parent metric")
+    }
     check_label_count(desc, values)
     let h = labels_hash(values)
     let key = h ^ (desc.id * 0x9e3779b97f4a7c15)
     let cached = cache.get(key) !? null
-    if isset(cached) && cached.desc.id == desc.id && labels_equal(cached.labels, values) : return cached
-    let child = locked_child[T](children ?? panic("unreachable"), desc, values, h)
-    cache.set(key, child)
+    if isset(cached) && !cached.is_removed() && cached.desc.id == desc.id && labels_equal(cached.labels, values) : return cached
+    let child = locked_child[T](children, desc, values, h) ! panic("Metric " + desc.name + " reached max_series limit (" + desc.max_series + ")")
+    cache_put[T](cache, key, child)
     return child
 }
 
-fn locked_child[T](children: atomic Lock[Children[T]], desc: atomic Desc, values: local &[String], h: uint) atomic T {
+fn try_find_child[T](cache: HashMap[uint, atomic T], children: ?atomic Lock[Children[T]], desc: atomic Desc, values: local &[String]) atomic T !MetricsError {
+    if !isset(children) : throw .unexpected_labels
+    if values.length != desc.label_names.length : throw .label_count_mismatch
+    let h = labels_hash(values)
+    let key = h ^ (desc.id * 0x9e3779b97f4a7c15)
+    let cached = cache.get(key) !? null
+    if isset(cached) && !cached.is_removed() && cached.desc.id == desc.id && labels_equal(cached.labels, values) : return cached
+    let child = locked_child[T](children, desc, values, h) !>
+    cache_put[T](cache, key, child)
+    return child
+}
+
+fn cache_put[T](cache: HashMap[uint, atomic T], key: uint, child: atomic T) {
+    if cache.length >= THREAD_CACHE_MAX : cache.clear()
+    cache.set(key, child)
+}
+
+fn locked_child[T](children: atomic Lock[Children[T]], desc: atomic Desc, values: local &[String], h: uint) atomic T !MetricsError {
     lock children as c {
+        let slot = h
         while true {
-            let found = c.map.get(h) ! break
+            let found = c.map.get(slot) ! break
             if labels_equal(found.labels, values) : return found
-            h++
+            slot++
         }
+        if desc.max_series > 0 && c.list.length >= desc.max_series : throw .too_many_series
         let child: atomic T = T.new_child(desc, copy_labels(values))
-        c.map.set(h, child)
+        c.map.set(slot, child)
         c.list.append(child)
         return child
     }
+}
+
+fn remove_child[T](cache: HashMap[uint, atomic T], children: ?atomic Lock[Children[T]], desc: atomic Desc, values: local &[String]) bool {
+    if !isset(children) {
+        if desc.label_names.length == 0 : panic("Metric " + desc.name + " has no labels, cannot call remove()")
+        panic("Series of " + desc.name + " already has labels, call remove() on the parent metric")
+    }
+    check_label_count(desc, values)
+    let h = labels_hash(values)
+    let key = h ^ (desc.id * 0x9e3779b97f4a7c15)
+    let removed = false
+    lock children as c {
+        let slot = h
+        while true {
+            let found = c.map.get(slot) ! break
+            if labels_equal(found.labels, values) {
+                found.mark_removed()
+                // Backward-shift deletion preserves linear-probe chains for colliding keys
+                let hole = slot
+                c.map.remove(hole)
+                let cur = hole + 1
+                while true {
+                    let next = c.map.get(cur) ! break
+                    let orig = labels_hash(next.labels)
+                    if (hole - orig) < (cur - orig) {
+                        c.map.set(hole, next)
+                        c.map.remove(cur)
+                        hole = cur
+                    }
+                    cur++
+                }
+                each c.list as item, idx {
+                    if item == found {
+                        c.list.remove(idx)
+                        break
+                    }
+                }
+                removed = true
+                break
+            }
+            slot++
+        }
+    }
+    if removed : cache.remove(key)
+    return removed
+}
+
+fn reset_children[T](cache: HashMap[uint, atomic T], children: ?atomic Lock[Children[T]], desc: atomic Desc) {
+    if !isset(children) {
+        if desc.label_names.length == 0 : panic("Metric " + desc.name + " has no labels, cannot call reset()")
+        panic("Series of " + desc.name + " already has labels, call reset() on the parent metric")
+    }
+    lock children as c {
+        each c.list as child : child.mark_removed()
+        c.map.clear()
+        c.list.clear()
+    }
+    // Drop entries for this metric from the calling thread's cache right away
+    cache.remove_where(fn(item: atomic T, k: uint) bool { return item.desc.id == desc.id })
+}
+
+fn count_series[T](children: ?atomic Lock[Children[T]]) uint {
+    if !isset(children) : return 1
+    lock children as c {
+        return c.list.length
+    }
+}
+
+/// Clears this thread's label lookup caches, releasing references to previously accessed
+/// labeled series.
+///
+/// Useful after discarding temporary registries on a long-lived thread.
++ fn clear_thread_cache() {
+    counter_cache.clear()
+    gauge_cache.clear()
+    histogram_cache.clear()
 }
 
 fn labels_hash(values: local &[String]) uint {
@@ -78,18 +182,18 @@ fn check_label_count(desc: atomic Desc, values: local &[String]) {
     if values.length != desc.label_names.length : panic("Metric " + desc.name + " takes " + desc.label_names.length + " label values, got " + values.length)
 }
 
-fn make_desc(name: String, help: String, kind: String, labels: local &[String]) Desc {
-    if !valid_name(name, true) : panic("Invalid metric name: '" + name + "'")
+fn make_desc_checked(name: String, help: String, kind: String, labels: local &[String], max_series: uint (0)) Desc !MetricsError {
+    if !valid_name(name, true) : throw .invalid_name
     each labels as label {
-        if !valid_name(label, false) || label.starts_with("__") : panic("Invalid label name '" + label + "' for metric " + name)
-        if kind == "histogram" && label == "le" : panic("A histogram cannot have a label named 'le': " + name)
+        if !valid_name(label, false) || label.starts_with("__") : throw .invalid_label
+        if kind == "histogram" && label == "le" : throw .invalid_label
     }
     each labels as label, i {
         each labels as other, j {
-            if j < i && label == other : panic("Label '" + label + "' given twice for metric " + name)
+            if j < i && label == other : throw .invalid_label
         }
     }
-    let desc = Desc { name: name, help: help, kind: kind, label_names: Array[String].new(labels.length) }
+    let desc = Desc { name: name, help: help, kind: kind, label_names: Array[String].new(labels.length), max_series: max_series }
     each labels as label : desc.label_names.append(label)
     return desc
 }

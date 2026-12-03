@@ -75,3 +75,59 @@ test "Observe since" {
     assert(h.count() == 1)
     assert(h.sum() >= 0 && h.sum() < 1)
 }
+
+test "Observe since clamps future start_ns to zero" {
+    let r = metrics.Registry.new()
+    let h = r.histogram("future_seconds", "Future.", buckets: .{ 0.0, 1.0 })
+    h.observe_since(time.mono_ns() + 10_000_000_000)
+    assert(h.count() == 1)
+    assert(h.sum() == 0.0)
+    let bc = h.bucket_counts()
+    assert(bc.length == 3 && bc[0] == 1 && bc[1] == 1 && bc[2] == 1)
+}
+
+test "Bucket counts and exponential_buckets_range" {
+    let r = metrics.Registry.new()
+    let b = metrics.exponential_buckets_range(1, 1000, 4)
+    assert(b.length == 4)
+    assert(b[0] == 1.0)
+    assert(b[1] > 9.999 && b[1] < 10.001)
+    assert(b[2] > 99.99 && b[2] < 100.01)
+    assert(b[3] == 1000.0)
+
+    let h = r.histogram("range_h", "Range.", buckets: b)
+    h.observe(0.5)
+    h.observe(9.5)
+    h.observe(500)
+    h.observe(1000)
+    h.observe(5000)
+    let counts = h.bucket_counts()
+    assert(counts.length == 5)
+    assert(counts[0] == 1)
+    assert(counts[1] == 2)
+    assert(counts[2] == 2)
+    assert(counts[3] == 4)
+    assert(counts[4] == 5)
+}
+
+test "Empty buckets and edge observations" {
+    let r = metrics.Registry.new()
+    let empty = r.histogram("empty_b", "Empty.", buckets: .{})
+    empty.observe(42)
+    assert(empty.count() == 1)
+    assert(empty.sum() == 42)
+    let text = r.text()
+    assert(text.contains("empty_b_bucket{le=\"+Inf\"} 1\n"))
+    assert(text.contains("empty_b_count 1\n"))
+
+    let h = r.histogram("edge_h", "Edge.", buckets: .{ 0.0, 10.0 })
+    h.observe(-5.0)
+    h.observe(-1.0 / 0.0)
+    h.observe(1.0 / 0.0)
+    h.observe(0.0 / 0.0)
+    let bc = h.bucket_counts()
+    assert(bc[0] == 2)
+    assert(bc[1] == 2)
+    assert(bc[2] == 4)
+    assert(h.count() == 4)
+}

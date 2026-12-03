@@ -1,4 +1,5 @@
 use valk.time
+use valk.math
 
 /// The bucket bounds a histogram gets when none are given, in seconds: from 5 ms to 10 s,
 /// the same as the official Prometheus clients.
@@ -25,6 +26,7 @@ global histogram_cache: HashMap[uint, atomic Histogram] (.{})
     desc: atomic Desc
     children: ?atomic Lock[Children[Histogram]] (null)
     labels: &[String] ([String]{})
+    removed: u8 (0)
     // Keeps the values that every thread updates off the cache line of the fields above
     pad: [u64 x 8] (@undefined)
     // One count per bound and one for +Inf, not cumulative
@@ -48,12 +50,17 @@ global histogram_cache: HashMap[uint, atomic Histogram] (.{})
     }
 
     /// Records the seconds since `start_ns`, a reading of `time.mono_ns()`.
+    ///
+    /// Clamps to `0.0` if `start_ns` is in the future.
     + fn observe_since(start_ns: uint) {
-        this.observe((time.mono_ns() - start_ns).to(f64) / 1e9)
+        let now = time.mono_ns()
+        let elapsed = now > start_ns ? (now - start_ns).to(f64) / 1e9 : 0.0
+        this.observe(elapsed)
     }
 
     /// Returns the number of observations.
     + fn count() u64 {
+        if isset(this.children) : no_labels(this.desc)
         let n: u64 = 0
         each this.counts as c : n += c
         return n
@@ -61,74 +68,162 @@ global histogram_cache: HashMap[uint, atomic Histogram] (.{})
 
     /// Returns the sum of all observations.
     + fn sum() f64 {
+        if isset(this.children) : no_labels(this.desc)
         return this.total
+    }
+
+    /// Returns the cumulative bucket counts in order of the configured upper bounds,
+    /// followed by `+Inf` (the total count).
+    + fn bucket_counts() Array[u64] {
+        if isset(this.children) : no_labels(this.desc)
+        let result = Array[u64].new(this.counts.length)
+        let n: u64 = 0
+        each this.counts as c {
+            n += c
+            result.append(n)
+        }
+        return result
     }
 
     /// Returns the series for these label values, one for each label name in order, and
     /// creates it on first use.
     ///
     /// A repeated call does not allocate; keep the result to skip the lookup altogether.
-    /// Panics when the number of values does not match the label names.
+    /// Panics when called on an unlabeled metric or child series, when the number of
+    /// values does not match the label names, or when `max_series` is exceeded.
     + fn with(values: local &[String]) atomic Histogram {
         return find_child[Histogram](histogram_cache, this.children, this.desc, values)
+    }
+
+    /// Fallible version of `with`; throws `MetricsError` instead of panicking.
+    + fn try_with(values: local &[String]) atomic Histogram !MetricsError {
+        return try_find_child[Histogram](histogram_cache, this.children, this.desc, values) !>
+    }
+
+    /// Removes the labeled series for `values`, returning `true` if it existed.
+    ///
+    /// Invalidates cached lookups on all threads. Panics on an unlabeled metric, a child
+    /// series, or a label count mismatch.
+    + fn remove(values: local &[String]) bool {
+        return remove_child[Histogram](histogram_cache, this.children, this.desc, values)
+    }
+
+    /// Removes all labeled series from this metric, freeing their memory and cardinality
+    /// slots. Panics on an unlabeled metric or a child series.
+    + fn reset() {
+        reset_children[Histogram](histogram_cache, this.children, this.desc)
+    }
+
+    /// Returns the number of active series (1 for an unlabeled histogram or child series).
+    + fn series_count() uint {
+        return count_series[Histogram](this.children)
+    }
+
+    fn is_removed() bool {
+        return atomic_load(this.removed) != 0
+    }
+
+    fn mark_removed() {
+        atomic_store(this.removed, 1)
     }
 
     static fn new_child(desc: atomic Desc, labels: &[String]) Histogram {
         return Histogram { desc: desc, labels: labels, counts: [u64]{ 0 x desc.bounds.length + 1 } }
     }
 
-    fn write_text(out: ByteBuffer) {
-        write_header(out, this.desc)
+    /// Writes this histogram and all of its series to `out`.
+    + fn collect(out: Encoder) {
+        out.write_header(this.desc)
         let children = this.children
         if !isset(children) {
             this.write_series(out)
             return
         }
+        let list = Array[atomic Histogram].new()
         lock children as c {
-            each c.list as child : child.write_series(out)
+            list.increase_size(c.list.length)
+            each c.list as child : list.append(child)
         }
+        each list as child : child.write_series(out)
     }
 
-    fn write_series(out: ByteBuffer) {
+    fn write_series(out: Encoder) {
         let desc = this.desc
         let bounds = desc.bounds
         let n: u64 = 0
         each this.counts as count, i {
             n += count
             let le = i < bounds.length ? desc.bound_texts[i] : "+Inf"
-            write_sample(out, desc.name, "_bucket", desc, this.labels, "le", le, n.to(f64))
+            out.write_sample_u64(desc.name, "_bucket", desc, this.labels, "le", le, n)
         }
-        write_sample(out, desc.name, "_sum", desc, this.labels, "", "", this.total)
-        write_sample(out, desc.name, "_count", desc, this.labels, "", "", n.to(f64))
+        out.write_sample(desc.name, "_sum", desc, this.labels, "", "", this.total)
+        out.write_sample_u64(desc.name, "_count", desc, this.labels, "", "", n)
     }
 }
 
-fn check_buckets(name: String, buckets: local &[f64]) Array[f64] {
+fn check_buckets_checked(buckets: local &[f64]) Array[f64] !MetricsError {
     let list = Array[f64].new(buckets.length)
     each buckets as b, i {
-        if b != b : panic("A bucket bound of " + name + " is NaN")
-        if i > 0 && b <= buckets[i - 1] : panic("The bucket bounds of " + name + " must increase")
-        // +Inf is always there
-        if b.is_infinite() && b > 0 : break
+        if b != b : throw .invalid_buckets
+        if b.is_infinite() && b < 0 : throw .invalid_buckets
+        if i > 0 && b <= buckets[i - 1] : throw .invalid_buckets
+        // +Inf is always added; keep checking remaining entries so trailing invalid bounds are caught
+        if b.is_infinite() && b > 0 : continue
         list.append(b)
     }
     return list
 }
 
 /// Returns `count` bucket bounds: `start`, `start + width`, `start + 2 * width`, ...
+///
+/// Panics when `start` or `width` is not finite, when `width <= 0`, or when bounds
+/// overflow to infinity.
 + fn linear_buckets(start: f64, width: f64, count: uint) Array[f64] {
+    if start != start || start.is_infinite() : panic("linear_buckets: start must be finite")
+    if !(width > 0) || width.is_infinite() : panic("linear_buckets: width must be finite and > 0")
     let list = Array[f64].new(count)
-    each 0..count as i : list.append(start + width * i.to(f64))
+    each 0..count as i {
+        let b = start + width * i.to(f64)
+        if b.is_infinite() : panic("linear_buckets: bound overflowed to infinity")
+        if i > 0 && b <= list[i - 1] : panic("linear_buckets: bounds are not strictly increasing")
+        list.append(b)
+    }
     return list
 }
 
 /// Returns `count` bucket bounds: `start`, `start * factor`, `start * factor^2`, ...
+///
+/// Panics when `start <= 0`, `factor <= 1`, inputs are not finite, or bounds overflow
+/// to infinity.
 + fn exponential_buckets(start: f64, factor: f64, count: uint) Array[f64] {
+    if !(start > 0) || start.is_infinite() : panic("exponential_buckets: start must be finite and > 0")
+    if !(factor > 1) || factor.is_infinite() : panic("exponential_buckets: factor must be finite and > 1")
     let list = Array[f64].new(count)
     let b = start
     each 0..count as i {
+        if b.is_infinite() : panic("exponential_buckets: bound overflowed to infinity")
         list.append(b)
         b *= factor
+    }
+    return list
+}
+
+/// Returns `count` exponentially spaced bucket bounds spanning from `min` to `max`
+/// inclusive.
+///
+/// Requires `count >= 2`, finite `min > 0`, and finite `max > min`.
++ fn exponential_buckets_range(min: f64, max: f64, count: uint) Array[f64] {
+    if count < 2 : panic("exponential_buckets_range: count must be at least 2")
+    if !(min > 0) || min.is_infinite() : panic("exponential_buckets_range: min must be finite and > 0")
+    if !(max > min) || max.is_infinite() : panic("exponential_buckets_range: max must be finite and > min")
+    let list = Array[f64].new(count)
+    let ratio = max / min
+    let steps = (count - 1).to(f64)
+    each 0..count as i {
+        let b = i == 0 ? min : (i + 1 == count ? max : min * math.pow(ratio, i.to(f64) / steps))
+        if b.is_infinite() || b != b : panic("exponential_buckets_range: invalid bound")
+        if i > 0 && b <= list[i - 1] : panic("exponential_buckets_range: bounds are not strictly increasing")
+        list.append(b)
     }
     return list
 }

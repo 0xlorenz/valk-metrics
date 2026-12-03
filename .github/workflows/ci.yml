@@ -9,7 +9,7 @@ on:
     branches: [ main ]
 
 env:
-  VALK_VERSION: "0.7.8"
+  VALK_VERSION: "0.9.1"
 
 jobs:
   test:
@@ -31,8 +31,19 @@ jobs:
       - name: Install valk
         run: vman use "$VALK_VERSION"
 
+      - name: Lint sources
+        run: make lint
+
       - name: Run the tests
         run: make test
+
+      - name: Build and run example
+        run: make example
+
+      - name: Check exposition format with prometheus_client
+        run: |
+          python3 -m pip install --quiet prometheus-client
+          python3 tests/check-format.py
 
       - name: Check that the api docs match the source
         run: |

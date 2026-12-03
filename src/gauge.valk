@@ -19,6 +19,7 @@ global gauge_cache: HashMap[uint, atomic Gauge] (.{})
     desc: atomic Desc
     children: ?atomic Lock[Children[Gauge]] (null)
     labels: &[String] ([String]{})
+    removed: u8 (0)
     // Keeps the values that every thread updates off the cache line of the fields above
     pad: [u64 x 8] (@undefined)
     current: f64 (0)
@@ -58,6 +59,7 @@ global gauge_cache: HashMap[uint, atomic Gauge] (.{})
 
     /// Returns the current value.
     + fn value() f64 {
+        if isset(this.children) : no_labels(this.desc)
         return this.current
     }
 
@@ -65,26 +67,63 @@ global gauge_cache: HashMap[uint, atomic Gauge] (.{})
     /// creates it on first use.
     ///
     /// A repeated call does not allocate; keep the result to skip the lookup altogether.
-    /// Panics when the number of values does not match the label names.
+    /// Panics when called on an unlabeled metric or child series, when the number of
+    /// values does not match the label names, or when `max_series` is exceeded.
     + fn with(values: local &[String]) atomic Gauge {
         return find_child[Gauge](gauge_cache, this.children, this.desc, values)
+    }
+
+    /// Fallible version of `with`; throws `MetricsError` instead of panicking.
+    + fn try_with(values: local &[String]) atomic Gauge !MetricsError {
+        return try_find_child[Gauge](gauge_cache, this.children, this.desc, values) !>
+    }
+
+    /// Removes the labeled series for `values`, returning `true` if it existed.
+    ///
+    /// Invalidates cached lookups on all threads. Panics on an unlabeled metric, a child
+    /// series, or a label count mismatch.
+    + fn remove(values: local &[String]) bool {
+        return remove_child[Gauge](gauge_cache, this.children, this.desc, values)
+    }
+
+    /// Removes all labeled series from this metric, freeing their memory and cardinality
+    /// slots. Panics on an unlabeled metric or a child series.
+    + fn reset() {
+        reset_children[Gauge](gauge_cache, this.children, this.desc)
+    }
+
+    /// Returns the number of active series (1 for an unlabeled gauge or child series).
+    + fn series_count() uint {
+        return count_series[Gauge](this.children)
+    }
+
+    fn is_removed() bool {
+        return atomic_load(this.removed) != 0
+    }
+
+    fn mark_removed() {
+        atomic_store(this.removed, 1)
     }
 
     static fn new_child(desc: atomic Desc, labels: &[String]) Gauge {
         return Gauge { desc: desc, labels: labels }
     }
 
-    fn write_text(out: ByteBuffer) {
-        write_header(out, this.desc)
+    /// Writes this gauge and all of its series to `out`.
+    + fn collect(out: Encoder) {
+        out.write_header(this.desc)
         let children = this.children
         if !isset(children) {
-            write_sample(out, this.desc.name, "", this.desc, this.labels, "", "", this.current)
+            out.write_sample(this.desc.name, "", this.desc, this.labels, "", "", this.current)
             return
         }
+        let list = Array[atomic Gauge].new()
         lock children as c {
-            each c.list as child {
-                write_sample(out, this.desc.name, "", this.desc, child.labels, "", "", child.current)
-            }
+            list.increase_size(c.list.length)
+            each c.list as child : list.append(child)
+        }
+        each list as child {
+            out.write_sample(this.desc.name, "", this.desc, child.labels, "", "", child.current)
         }
     }
 }

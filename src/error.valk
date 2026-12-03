@@ -1,0 +1,64 @@
+use valk.http
+
+/// Error returned by fallible metric registration and lookup operations.
+///
+/// - `invalid_name`: metric name is empty or contains invalid characters.
+/// - `invalid_label`: label name is invalid, starts with `__`, is duplicated, or is `le` on a histogram.
+/// - `invalid_buckets`: histogram bucket bounds contain NaN, `-Inf`, are not strictly increasing,
+///   or have bounds after `+Inf`.
+/// - `duplicate_name`: a metric or histogram sample suffix with that name is already registered.
+/// - `type_mismatch`: `get_or_create_*` found an existing metric with a different type or label set.
+/// - `missing_labels`: an operation requires label values or at least one metric name.
+/// - `unexpected_labels`: `with()` / `try_with()` was called on an unlabeled metric or an already-labeled series.
+/// - `label_count_mismatch`: the number of label values does not match the metric's label names.
+/// - `too_many_series`: creating a new labeled series would exceed `max_series`.
+/// - `negative_counter`: a negative or NaN amount was passed to `Counter.try_add()`.
++ union MetricsError {
+    invalid_name
+    invalid_label
+    invalid_buckets
+    duplicate_name
+    type_mismatch
+    missing_labels
+    unexpected_labels
+    label_count_mismatch
+    too_many_series
+    negative_counter
+
+    + fn to_string() String $auto {
+        return match this : String {
+            .invalid_name => "invalid_name"
+            .invalid_label => "invalid_label"
+            .invalid_buckets => "invalid_buckets"
+            .duplicate_name => "duplicate_name"
+            .type_mismatch => "type_mismatch"
+            .missing_labels => "missing_labels"
+            .unexpected_labels => "unexpected_labels"
+            .label_count_mismatch => "label_count_mismatch"
+            .too_many_series => "too_many_series"
+            .negative_counter => "negative_counter"
+        }
+    }
+}
+
+/// Error returned by Prometheus Pushgateway operations (`push`, `push_add`, `delete_pushed`).
+///
+/// - `invalid_job`: the job name is empty.
+/// - `invalid_label`: a grouping label name is not a valid Prometheus label name.
+/// - `status`: the Pushgateway answered with a non-2xx HTTP status code.
+/// - `http`: an underlying HTTP transport or protocol error.
++ union PushError {
+    invalid_job
+    invalid_label
+    status(uint)
+    http(http.HttpError) $auto
+
+    + fn to_string() String $auto {
+        return match this : String {
+            .invalid_job => "invalid_job"
+            .invalid_label => "invalid_label"
+            .status(code) => "status " + code
+            .http(e) => e.to_string()
+        }
+    }
+}
