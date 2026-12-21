@@ -81,7 +81,7 @@ fn metrics_response(r: atomic Registry, req: http.Request, gzip: bool) http.Resp
     let buf = ByteBuffer.new(4096)
     r.write_buffer(buf)
     if gzip {
-        let ae = req.header("accept-encoding") !? ""
+        let ae = req.header("accept-encoding") ! ""
         if accepts_gzip(ae) {
             let compressed = compress.gzip(buf.view(0, buf.length))
             let res = http.Response.new(compressed, 200, CONTENT_TYPE)
@@ -115,7 +115,7 @@ fn accepts_gzip(header: String) bool {
             if param.bytes >= 2 && (param[0] == 'q' || param[0] == 'Q') {
                 let rest = param.range(1, param.bytes - 1).trim()
                 if rest.starts_with("=") {
-                    let qval = rest.range(1, rest.bytes - 1).trim().to_float() !? -1.0
+                    let qval = rest.range(1, rest.bytes - 1).trim().to_float() ! -1.0
                     if qval >= 0.0 && qval <= 1.0 : q = qval
                     else : q = 0.0
                 }

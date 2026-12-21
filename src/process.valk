@@ -31,17 +31,17 @@ value TICKS (100.0)
 class ProcessMetrics is Collector {
     + fn collect(out: Encoder) {
         #if OS == "linux"
-        let fields = stat_fields(fs.read("/proc/self/stat") !? "")
+        let fields = stat_fields(fs.read("/proc/self/stat") ! "")
         if fields.length > 19 {
-            let cpu = (fields[11].to_uint() !? 0) + (fields[12].to_uint() !? 0)
+            let cpu = (fields[11].to_uint() ! 0) + (fields[12].to_uint() ! 0)
             out.counter("process_cpu_seconds_total", "Total user and system CPU time spent in seconds.", cpu.to(f64) / TICKS)
             let boot = cached_boot_time.get()
             if boot > 0 {
-                let start = fields[19].to_uint() !? 0
+                let start = fields[19].to_uint() ! 0
                 out.gauge("process_start_time_seconds", "Start time of the process since unix epoch in seconds.", boot + start.to(f64) / TICKS)
             }
         }
-        let status = fs.read("/proc/self/status") !? ""
+        let status = fs.read("/proc/self/status") ! ""
         let vm = status_kb(status, "VmSize:")
         if vm >= 0 {
             out.gauge("process_virtual_memory_bytes", "Virtual memory size in bytes.", vm * 1024)
@@ -97,9 +97,9 @@ fn stat_fields(stat: String) Array[String] {
 
 fn read_boot_time() f64 {
     #if OS == "linux"
-    let text = fs.read("/proc/stat") !? ""
+    let text = fs.read("/proc/stat") ! ""
     each text.split("\n") as line {
-        if line.starts_with("btime ") : return (line.range(6, line.bytes - 6).trim().to_uint() !? 0).to(f64)
+        if line.starts_with("btime ") : return (line.range(6, line.bytes - 6).trim().to_uint() ! 0).to(f64)
     }
     #end
     return 0
@@ -123,11 +123,11 @@ fn open_fds() int {
 }
 
 fn max_fds() u64 {
-    let text = fs.read("/proc/self/limits") !? ""
+    let text = fs.read("/proc/self/limits") ! ""
     each text.split("\n") as line {
         if !line.starts_with("Max open files") : continue
         let parts = line.range(14, line.bytes - 14).trim().split(" ")
-        return (parts[0].to_uint() !? 0).to(u64)
+        return (parts[0].to_uint() ! 0).to(u64)
     }
     return 0
 }

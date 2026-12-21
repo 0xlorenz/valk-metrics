@@ -24,7 +24,7 @@ test "Middleware counts requests and serves the metrics" {
 
     let res = http.get("http://127.0.0.1:19781/metrics") !!
     assert(res.status == 200)
-    assert((res.headers.get("content-type") !? "") == metrics.CONTENT_TYPE)
+    assert((res.headers.get("content-type") ! "") == metrics.CONTENT_TYPE)
     let text = res.body
     assert(text.contains("# TYPE http_requests_total counter\n"))
     assert(text.contains("http_requests_total{method=\"GET\",status=\"200\"} 2\n"))
@@ -49,7 +49,7 @@ test "Handler" {
 
     let res = http.get("http://127.0.0.1:19782/metrics") !!
     assert(res.body == "# HELP served_total Served.\n# TYPE served_total counter\nserved_total 1\n")
-    assert((res.headers.get("content-type") !? "") == "text/plain; version=0.0.4; charset=utf-8")
+    assert((res.headers.get("content-type") ! "") == "text/plain; version=0.0.4; charset=utf-8")
 
     server.shutdown()
     await running !!
@@ -80,7 +80,7 @@ test "Process and GC metrics" {
 
 fn line_value(text: String, prefix: String) f64 {
     each text.split("\n") as line {
-        if line.starts_with(prefix) : return line.range(prefix.bytes, line.bytes - prefix.bytes).to_float() !? -1
+        if line.starts_with(prefix) : return line.range(prefix.bytes, line.bytes - prefix.bytes).to_float() ! -1
     }
     return -1
 }
@@ -127,8 +127,8 @@ test "Gzip content negotiation and HEAD on handler" {
     gz_headers.set("Accept-Encoding", "br, gzip;q=0.8")
     let gz_res = http.get("http://127.0.0.1:19783/metrics", http.Options { headers: gz_headers, decompress: false }) !!
     assert(gz_res.status == 200)
-    assert((gz_res.headers.get("content-encoding") !? "") == "gzip")
-    assert((gz_res.headers.get("vary") !? "") == "Accept-Encoding")
+    assert((gz_res.headers.get("content-encoding") ! "") == "gzip")
+    assert((gz_res.headers.get("vary") ! "") == "Accept-Encoding")
     assert(gz_res.body.bytes < expected.bytes)
     let plain = compress.gunzip(gz_res.body) !!
     assert(plain == expected)
@@ -138,7 +138,7 @@ test "Gzip content negotiation and HEAD on handler" {
     no_gz_headers.set("Accept-Encoding", "gzip;q=0, identity")
     let no_gz_res = http.get("http://127.0.0.1:19783/metrics", http.Options { headers: no_gz_headers, decompress: false }) !!
     assert(no_gz_res.status == 200)
-    assert((no_gz_res.headers.get("content-encoding") !? "") == "")
+    assert((no_gz_res.headers.get("content-encoding") ! "") == "")
     assert(no_gz_res.body == expected)
 
     // HEAD request returns 200 with empty body
@@ -156,7 +156,7 @@ test "Gzip content negotiation and HEAD on handler" {
     let raw_headers = http.Headers.new()
     raw_headers.set("Accept-Encoding", "gzip")
     let res2 = http.get("http://127.0.0.1:19784/metrics", http.Options { headers: raw_headers, decompress: false }) !!
-    assert((res2.headers.get("content-encoding") !? "") == "")
+    assert((res2.headers.get("content-encoding") ! "") == "")
     assert(res2.body == expected)
     server2.shutdown()
     await running2 !!
@@ -227,8 +227,8 @@ test "Pushgateway push, push_add, delete_pushed, and error handling" {
             c.method = req.method
             c.path = req.path
             c.body = req.body
-            c.content_type = req.header("content-type") !? ""
-            c.auth = req.header("authorization") !? ""
+            c.content_type = req.header("content-type") ! ""
+            c.auth = req.header("authorization") ! ""
         }
         return http.Response.empty(200)
     })

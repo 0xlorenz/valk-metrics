@@ -35,7 +35,7 @@ fn find_child[T](cache: HashMap[uint, atomic T], children: ?atomic Lock[Children
     check_label_count(desc, values)
     let h = labels_hash(values)
     let key = h ^ (desc.id * 0x9e3779b97f4a7c15)
-    let cached = cache.get(key) !? null
+    let cached = cache.get(key) ! null
     if isset(cached) && !cached.is_removed() && cached.desc.id == desc.id && labels_equal(cached.labels, values) : return cached
     let child = locked_child[T](children, desc, values, h) ! panic("Metric " + desc.name + " reached max_series limit (" + desc.max_series + ")")
     cache_put[T](cache, key, child)
@@ -47,7 +47,7 @@ fn try_find_child[T](cache: HashMap[uint, atomic T], children: ?atomic Lock[Chil
     if values.length != desc.label_names.length : throw .label_count_mismatch
     let h = labels_hash(values)
     let key = h ^ (desc.id * 0x9e3779b97f4a7c15)
-    let cached = cache.get(key) !? null
+    let cached = cache.get(key) ! null
     if isset(cached) && !cached.is_removed() && cached.desc.id == desc.id && labels_equal(cached.labels, values) : return cached
     let child = locked_child[T](children, desc, values, h) !>
     cache_put[T](cache, key, child)
