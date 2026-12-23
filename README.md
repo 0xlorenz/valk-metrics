@@ -211,3 +211,7 @@ Process metrics other than the start time are only read on Linux.
 `make lint` checks the sources and `make docs` regenerates the API documentation.
 `make check-format` checks the output with Python's `prometheus_client` parser, and with
 `promtool check metrics` when it is installed.
+
+## License
+
+[MIT](LICENSE).
