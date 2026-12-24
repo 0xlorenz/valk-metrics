@@ -1,0 +1,216 @@
+use metrics
+use valk.time
+use valk.thread
+
+test "Summary quantiles, count, sum, and exposition" {
+    let r = metrics.Registry.new()
+    let s = r.summary("rpc_seconds", "RPC latency.", max_age_ms: 0)
+
+    // Empty window returns NaN for quantiles
+    let empty_p50 = s.quantile(0.5)
+    assert(empty_p50 != empty_p50)
+    assert(s.count() == 0)
+    assert(s.sum() == 0)
+
+    // Observe 1..=100 (Valk range `start..count` runs `count` iterations from `start`)
+    each 1..100 as i {
+        s.observe(i.to(f64))
+    }
+    assert(s.count() == 100)
+    assert(s.sum() == 5050.0)
+    assert(s.quantile(0.0) == 1.0)
+    assert(s.quantile(1.0) == 100.0)
+    let p50 = s.quantile(0.5)
+    assert(p50 > 50.4 && p50 < 50.6)
+    let p90 = s.quantile(0.9)
+    assert(p90 > 90.0 && p90 < 90.2)
+    let p99 = s.quantile(0.99)
+    assert(p99 > 98.9 && p99 < 99.1)
+
+    // Out-of-range quantile returns NaN
+    let bad = s.quantile(1.5)
+    assert(bad != bad)
+
+    let text = r.text()
+    assert(text.contains("# HELP rpc_seconds RPC latency.\n# TYPE rpc_seconds summary\n"))
+    assert(text.contains("rpc_seconds{quantile=\"0.5\"} 50.5\n"))
+    assert(text.contains("rpc_seconds{quantile=\"0.9\"} 90.1"))
+    assert(text.contains("rpc_seconds{quantile=\"0.95\"} 95.05"))
+    assert(text.contains("rpc_seconds{quantile=\"0.99\"} 99.01"))
+    assert(text.contains("rpc_seconds_sum 5050\n"))
+    assert(text.contains("rpc_seconds_count 100\n"))
+
+    // Reset unlabeled summary
+    s.reset()
+    assert(s.count() == 0)
+    assert(s.sum() == 0)
+    let after_reset = s.quantile(0.5)
+    assert(after_reset != after_reset)
+}
+
+test "Summary with labels, remove, clear, max_series, and get_or_create" {
+    let r = metrics.Registry.new()
+    let s = r.summary("api_dur", "API duration.", .{ "op" }, quantiles: .{ 0.5, 0.99 }, max_series: 2)
+    s.with(.{ "get" }).observe(10)
+    s.with(.{ "get" }).observe(20)
+    s.with(.{ "put" }).observe(50)
+    assert(s.series_count() == 2)
+
+    let capped = false
+    s.try_with(.{ "del" }) ! {
+        capped = match E : bool {
+            .too_many_series => true
+            default => false
+        }
+    }
+    assert(capped)
+
+    let text = r.text()
+    assert(text.contains("api_dur{op=\"get\",quantile=\"0.5\"} 15\n"))
+    assert(text.contains("api_dur_sum{op=\"get\"} 30\n"))
+    assert(text.contains("api_dur_count{op=\"get\"} 2\n"))
+    assert(text.contains("api_dur{op=\"put\",quantile=\"0.99\"} 50\n"))
+
+    assert(s.remove(.{ "get" }))
+    assert(!s.remove(.{ "get" }))
+    assert(s.series_count() == 1)
+
+    s.clear()
+    assert(s.series_count() == 0)
+
+    let reused = r.get_or_create_summary("api_dur", "API duration.", .{ "op" }) ! {
+        assert(false)
+        return
+    }
+    reused.with(.{ "get" }).observe(4)
+    assert(s.with(.{ "get" }).count() == 1)
+
+    // Mismatched type
+    let mismatch = false
+    r.get_or_create_counter("api_dur", "Wrong.", .{ "op" }) ! {
+        mismatch = match E : bool {
+            .type_mismatch => true
+            default => false
+        }
+    }
+    assert(mismatch)
+}
+
+test "Summary sliding window expiration and reservoir bound" {
+    let r = metrics.Registry.new()
+    let s = r.summary("win_dur", "Windowed.", quantiles: .{ 0.5 }, max_age_ms: 40, age_buckets: 4)
+    s.observe(10.0)
+    s.observe(20.0)
+    assert(s.quantile(0.5) == 15.0)
+    assert(s.count() == 2)
+
+    // Wait past the 40ms window so all buckets expire
+    time.sleep_ms(65)
+    let expired = s.quantile(0.5)
+    assert(expired != expired)
+    // Lifetime count and sum remain intact
+    assert(s.count() == 2)
+    assert(s.sum() == 30.0)
+
+    // New observation populates fresh window
+    s.observe(42.0)
+    assert(s.quantile(0.5) == 42.0)
+    assert(s.count() == 3)
+    assert(s.sum() == 72.0)
+
+    // Bounded reservoir sampling over many observations
+    let bounded = r.summary("res_dur", "Reservoir.", quantiles: .{ 0.5 }, max_age_ms: 0, max_samples: 128)
+    each 1..2000 as i : bounded.observe(i.to(f64))
+    assert(bounded.count() == 2000)
+    let est = bounded.quantile(0.5)
+    assert(est > 600.0 && est < 1400.0)
+}
+
+test "Summary timers, NaN safety, and validation" {
+    let r = metrics.Registry.new()
+    let s = r.summary("timed_s", "Timed.", quantiles: .{ 0.5, 0.9 })
+    let t = s.start_timer()
+    time.sleep_ms(5)
+    let d1 = t.observe()
+    let d2 = t.observe()
+    assert(d1 >= 0.003 && d1 == d2)
+    assert(s.count() == 1)
+
+    let d3 = s.time(fn() { time.sleep_ms(2) })
+    assert(d3 >= 0.001)
+    assert(s.count() == 2)
+
+    s.observe_since(time.mono_ns())
+    assert(s.count() == 3)
+
+    // NaN observations must not corrupt sorting
+    s.observe(0.0 / 0.0)
+    assert(s.count() == 4)
+    let med = s.quantile(0.5)
+    assert(med >= 0.0)
+
+    // Invalid quantiles
+    let bad_q = false
+    r.try_summary("bad1", "Bad.", quantiles: .{ 0.5, 1.2 }) ! {
+        bad_q = match E : bool {
+            .invalid_quantiles => true
+            default => false
+        }
+    }
+    assert(bad_q)
+
+    let dup_q = false
+    r.try_summary("bad2", "Bad.", quantiles: .{ 0.5, 0.5 }) ! {
+        dup_q = match E : bool {
+            .invalid_quantiles => true
+            default => false
+        }
+    }
+    assert(dup_q)
+
+    let bad_lbl = false
+    r.try_summary("bad3", "Bad.", .{ "quantile" }) ! {
+        bad_lbl = match E : bool {
+            .invalid_label => true
+            default => false
+        }
+    }
+    assert(bad_lbl)
+
+    // Suffix collision with _sum / _count
+    let col = false
+    r.try_counter("timed_s_sum", "Collides.") ! {
+        col = match E : bool {
+            .duplicate_name => true
+            default => false
+        }
+    }
+    assert(col)
+}
+
+test "Summary concurrent updates and scrapes" {
+    let r = metrics.Registry.new()
+    let s = r.summary("mt_summary", "MT.", .{ "worker" }, quantiles: .{ 0.5, 0.95 }, max_samples: 256)
+    let threads = Array[thread.Thread[void]].new()
+    each 0..4 as wi {
+        let label = "w" + wi.to_string()
+        threads.append(thread.start(fn() {
+            let child = s.with(.{ label })
+            each 1..500 as j {
+                child.observe(j.to(f64))
+            }
+        }) !!)
+    }
+    threads.append(thread.start(fn() {
+        each 0..50 as i {
+            let text = r.text()
+            assert(text.contains("# TYPE mt_summary summary\n"))
+        }
+    }) !!)
+    each threads as th : th.await()
+    each 0..4 as wi {
+        let child = s.with(.{ "w" + wi.to_string() })
+        assert(child.count() == 500)
+        assert(child.sum() == 125250.0)
+    }
+}

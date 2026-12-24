@@ -34,6 +34,12 @@ assert sample("latency_seconds_bucket", op="read", le="+Inf") == 2
 assert sample("latency_seconds_count", op="read") == 2
 assert sample("latency_seconds_sum", op="write") == 12
 assert sample("sizes_bucket", le="100") == 1
+assert families["rpc_duration_seconds"].type == "summary"
+assert sample("rpc_duration_seconds", quantile="0.5") == 0.2
+assert sample("rpc_duration_seconds_count") == 2
+assert sample("app_build_info", version="0.1.6") == 1
+assert sample("worker_mode", worker_mode="active") == 1
+assert sample("worker_mode", worker_mode="idle") == 0
 assert sample("callback_value") == 2
 assert sample("valk_gc_heap_bytes") > 0
 print(f"prometheus_client: {len(families)} families parsed")

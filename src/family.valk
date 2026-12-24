@@ -15,6 +15,19 @@ class Desc {
     bounds: Array[f64] (.{})
     // The `le` label values of the bounds
     bound_texts: Array[String] (.{})
+    // Summaries: configured quantiles in [0, 1] and sliding window settings
+    quantiles: Array[f64] (.{})
+    quantile_texts: Array[String] (.{})
+    max_age_ns: uint (0)
+    age_buckets: uint (1)
+    max_samples: uint (1024)
+    // StateSets: valid state names in order
+    states: Array[String] (.{})
+    // Const label names from the owning registry (for post-registration validation)
+    const_label_names: Array[String] (.{})
+    // Optional OpenMetrics 1.0 exemplar storage (zero hot-path overhead when unused)
+    has_exemplars: u8 (0)
+    exemplars: atomic Lock[ExemplarStore] (new_exemplar_store())
 }
 
 // The labeled series of one metric, by the hash of their label values
@@ -116,14 +129,17 @@ fn remove_child[T](cache: HashMap[uint, atomic T], children: ?atomic Lock[Childr
             slot++
         }
     }
-    if removed : cache.remove(key)
+    if removed {
+        cache.remove(key)
+        remove_exemplars_for(desc, values)
+    }
     return removed
 }
 
 fn reset_children[T](cache: HashMap[uint, atomic T], children: ?atomic Lock[Children[T]], desc: atomic Desc) {
     if !isset(children) {
-        if desc.label_names.length == 0 : panic("Metric " + desc.name + " has no labels, cannot call reset()")
-        panic("Series of " + desc.name + " already has labels, call reset() on the parent metric")
+        if desc.label_names.length == 0 : panic("Metric " + desc.name + " has no labels, cannot call clear()")
+        panic("Series of " + desc.name + " already has labels, call clear() on the parent metric")
     }
     lock children as c {
         each c.list as child : child.mark_removed()
@@ -132,6 +148,7 @@ fn reset_children[T](cache: HashMap[uint, atomic T], children: ?atomic Lock[Chil
     }
     // Drop entries for this metric from the calling thread's cache right away
     cache.remove_where(fn(item: atomic T, k: uint) bool { return item.desc.id == desc.id })
+    clear_exemplars(desc)
 }
 
 fn count_series[T](children: ?atomic Lock[Children[T]]) uint {
@@ -149,6 +166,8 @@ fn count_series[T](children: ?atomic Lock[Children[T]]) uint {
     counter_cache.clear()
     gauge_cache.clear()
     histogram_cache.clear()
+    summary_cache.clear()
+    stateset_cache.clear()
 }
 
 fn labels_hash(values: local &[String]) uint {
@@ -182,26 +201,46 @@ fn check_label_count(desc: atomic Desc, values: local &[String]) {
     if values.length != desc.label_names.length : panic("Metric " + desc.name + " takes " + desc.label_names.length + " label values, got " + values.length)
 }
 
-fn make_desc_checked(name: String, help: String, kind: String, labels: local &[String], max_series: uint (0)) Desc !MetricsError {
+fn make_desc_checked(
+    name: String,
+    help: String,
+    kind: String,
+    labels: local &[String],
+    max_series: uint (0),
+    const_label_names: local &[String] (Array[String]{})
+) Desc !MetricsError {
     if !valid_name(name, true) : throw .invalid_name
     each labels as label {
         if !valid_name(label, false) || label.starts_with("__") : throw .invalid_label
         if kind == "histogram" && label == "le" : throw .invalid_label
+        if kind == "summary" && label == "quantile" : throw .invalid_label
+        if kind == "stateset" && label == name : throw .invalid_label
+        each const_label_names as cn {
+            if label == cn : throw .invalid_label
+        }
     }
     each labels as label, i {
         each labels as other, j {
             if j < i && label == other : throw .invalid_label
         }
     }
-    let desc = Desc { name: name, help: help, kind: kind, label_names: Array[String].new(labels.length), max_series: max_series }
+    each const_label_names as cn {
+        if kind == "stateset" && cn == name : throw .invalid_label
+    }
+    let desc = Desc { name: name, help: help, kind: kind, label_names: Array[String].new(labels.length), max_series: max_series, const_label_names: Array[String].new(const_label_names.length) }
     each labels as label : desc.label_names.append(label)
+    each const_label_names as cn : desc.const_label_names.append(cn)
     return desc
 }
 
 // Metric names may hold colons, label names may not
 fn valid_name(name: String, colon: bool) bool {
-    if name.bytes == 0 : return false
-    each name.view() as ch, i {
+    return valid_name_bytes(name.view(), colon)
+}
+
+fn valid_name_bytes(bytes: local &[u8], colon: bool) bool {
+    if bytes.length == 0 : return false
+    each bytes as ch, i {
         if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' : continue
         if colon && ch == ':' : continue
         if i > 0 && ch >= '0' && ch <= '9' : continue

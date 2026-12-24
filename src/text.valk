@@ -1,10 +1,22 @@
 use valk.io
 
-// The text exposition format, version 0.0.4
+// Text exposition formats: Prometheus 0.0.4 and OpenMetrics 1.0.0
 
 value STREAM_CHUNK_SIZE (4096)
+shared EMPTY_STRINGS: &[String] ([String]{})
 
-/// Writes metrics in the Prometheus text exposition format 0.0.4.
+/// Exposition text format used when encoding metrics.
+///
+/// - `prometheus`: Prometheus text exposition format 0.0.4 (`text/plain; version=0.0.4; charset=utf-8`).
+/// - `openmetrics`: OpenMetrics 1.0.0 text format (`application/openmetrics-text; version=1.0.0; charset=utf-8`),
+///   which normalizes counter family names / `_total` suffixes, supports native `info` and `stateset`
+///   types, emits exemplars when recorded, and terminates with `# EOF`.
++ enum Format: u8 {
+    prometheus
+    openmetrics
+}
+
+/// Writes metrics in the Prometheus text exposition format 0.0.4 or OpenMetrics 1.0.0.
 ///
 /// Passed to `Collector.collect` and `Registry.collect_fn`. Escapes HELP text and label
 /// values automatically and formats NaN, `+Inf`, `-Inf`, floats and unsigned integers.
@@ -14,19 +26,60 @@ value STREAM_CHUNK_SIZE (4096)
     - buf: ByteBuffer
     - sink: ?io.Writer (null)
     - err: ?io.IoError (null)
+    - format: Format (Format.prometheus)
+    - flushed_bytes: uint (0)
+    - start_bytes: uint (0)
+    - const_names: atomic &[String] (EMPTY_STRINGS)
+    - const_values: atomic &[String] (EMPTY_STRINGS)
 
-    static fn to_buffer(buf: ByteBuffer) Encoder {
-        return Encoder { buf: buf }
+    static fn to_buffer(buf: ByteBuffer, format: Format (Format.prometheus)) Encoder {
+        return Encoder { buf: buf, format: format, start_bytes: buf.length }
     }
 
-    static fn to_writer(sink: io.Writer) Encoder {
-        return Encoder { buf: ByteBuffer.new(STREAM_CHUNK_SIZE), sink: sink }
+    static fn to_writer(sink: io.Writer, format: Format (Format.prometheus)) Encoder {
+        return Encoder { buf: ByteBuffer.new(STREAM_CHUNK_SIZE), sink: sink, format: format }
+    }
+
+    /// Returns `true` when encoding in OpenMetrics 1.0 format.
+    + fn is_openmetrics() bool {
+        return this.format == Format.openmetrics
+    }
+
+    fn set_const_labels(names: atomic &[String], values: atomic &[String]) {
+        this.const_names = names
+        this.const_values = values
+    }
+
+    fn clear_const_labels() {
+        this.const_names = EMPTY_STRINGS
+        this.const_values = EMPTY_STRINGS
     }
 
     /// Writes `# HELP <name> <help>` and `# TYPE <name> <kind>` lines.
+    ///
+    /// In OpenMetrics 1.0 format, counter family names strip any trailing `_total`,
+    /// `# TYPE` precedes `# HELP`, and `info`/`stateset` are preserved natively.
+    /// In Prometheus 0.0.4 format, `info` and `stateset` map to `gauge`.
     + fn header(name: String, help: String, kind: String) {
         if isset(this.err) : return
-        write_help_type(this.buf, name, help, kind)
+        if this.format == Format.openmetrics {
+            let fam = kind == "counter" ? strip_total_suffix(name) : (kind == "info" ? strip_info_suffix(name) : name)
+            write_openmetrics_type_help(this.buf, fam, help, kind)
+        } else {
+            let prom_kind = (kind == "info" || kind == "stateset") ? "gauge" : kind
+            write_help_type(this.buf, name, help, prom_kind)
+        }
+        this.maybe_flush()
+    }
+
+    /// Writes `# UNIT <name> <unit>` in OpenMetrics 1.0 format (no-op in Prometheus 0.0.4).
+    + fn unit(name: String, unit: String) {
+        if isset(this.err) || this.format != Format.openmetrics || unit.bytes == 0 : return
+        this.buf.write("# UNIT ")
+        this.buf.write(name)
+        this.buf.write_byte(' ')
+        this.buf.write(unit)
+        this.buf.write_byte('\n')
         this.maybe_flush()
     }
 
@@ -36,7 +89,7 @@ value STREAM_CHUNK_SIZE (4096)
     + fn sample(name: String, value: f64, label_names: local &[String] (Array[String]{}), label_values: local &[String] (Array[String]{})) {
         if isset(this.err) : return
         if label_names.length != label_values.length : panic("Encoder.sample: label_names and label_values length mismatch")
-        write_sample_parts(this.buf, name, "", label_names, label_values, "", "")
+        write_sample_parts(this.buf, name, "", this.const_names, this.const_values, label_names, label_values, "", "")
         write_value(this.buf, value)
         this.buf.write_byte('\n')
         this.maybe_flush()
@@ -49,7 +102,7 @@ value STREAM_CHUNK_SIZE (4096)
     + fn sample_u64(name: String, value: u64, label_names: local &[String] (Array[String]{}), label_values: local &[String] (Array[String]{})) {
         if isset(this.err) : return
         if label_names.length != label_values.length : panic("Encoder.sample_u64: label_names and label_values length mismatch")
-        write_sample_parts(this.buf, name, "", label_names, label_values, "", "")
+        write_sample_parts(this.buf, name, "", this.const_names, this.const_values, label_names, label_values, "", "")
         write_u64(this.buf, value)
         this.buf.write_byte('\n')
         this.maybe_flush()
@@ -58,7 +111,8 @@ value STREAM_CHUNK_SIZE (4096)
     /// Writes `# HELP`, `# TYPE ... counter`, and one unlabeled float sample.
     + fn counter(name: String, help: String, value: f64) {
         this.header(name, help, "counter")
-        this.write_plain(name, value)
+        let sname = this.format == Format.openmetrics ? ensure_total_suffix(name) : name
+        this.write_plain(sname, value)
     }
 
     /// Writes `# HELP`, `# TYPE ... gauge`, and one unlabeled float sample.
@@ -70,7 +124,8 @@ value STREAM_CHUNK_SIZE (4096)
     /// Writes `# HELP`, `# TYPE ... counter`, and one unlabeled integer sample.
     + fn counter_u64(name: String, help: String, value: u64) {
         this.header(name, help, "counter")
-        this.write_plain_u64(name, value)
+        let sname = this.format == Format.openmetrics ? ensure_total_suffix(name) : name
+        this.write_plain_u64(sname, value)
     }
 
     /// Writes `# HELP`, `# TYPE ... gauge`, and one unlabeled integer sample.
@@ -85,8 +140,12 @@ value STREAM_CHUNK_SIZE (4096)
 
     fn write_plain(name: String, value: f64) {
         if isset(this.err) : return
-        this.buf.write(name)
-        this.buf.write_byte(' ')
+        if this.const_names.length == 0 {
+            this.buf.write(name)
+            this.buf.write_byte(' ')
+        } else {
+            write_sample_parts(this.buf, name, "", this.const_names, this.const_values, [String]{}, [String]{}, "", "")
+        }
         write_value(this.buf, value)
         this.buf.write_byte('\n')
         this.maybe_flush()
@@ -94,27 +153,48 @@ value STREAM_CHUNK_SIZE (4096)
 
     fn write_plain_u64(name: String, value: u64) {
         if isset(this.err) : return
-        this.buf.write(name)
-        this.buf.write_byte(' ')
+        if this.const_names.length == 0 {
+            this.buf.write(name)
+            this.buf.write_byte(' ')
+        } else {
+            write_sample_parts(this.buf, name, "", this.const_names, this.const_values, [String]{}, [String]{}, "", "")
+        }
         write_u64(this.buf, value)
         this.buf.write_byte('\n')
         this.maybe_flush()
     }
 
-    fn write_sample(name: String, suffix: String, desc: atomic Desc, values: local &[String], extra_name: String, extra_value: String, value: f64) {
+    fn write_sample(name: String, suffix: String, desc: atomic Desc, values: local &[String], extra_name: String, extra_value: String, value: f64, exemplar: ?Exemplar (null)) {
         if isset(this.err) : return
-        write_sample_parts(this.buf, name, suffix, desc.label_names, values, extra_name, extra_value)
+        write_sample_parts(this.buf, name, suffix, this.const_names, this.const_values, desc.label_names, values, extra_name, extra_value)
         write_value(this.buf, value)
+        if this.format == Format.openmetrics && isset(exemplar) {
+            write_exemplar(this.buf, exemplar)
+        }
         this.buf.write_byte('\n')
         this.maybe_flush()
     }
 
-    fn write_sample_u64(name: String, suffix: String, desc: atomic Desc, values: local &[String], extra_name: String, extra_value: String, value: u64) {
+    fn write_sample_u64(name: String, suffix: String, desc: atomic Desc, values: local &[String], extra_name: String, extra_value: String, value: u64, exemplar: ?Exemplar (null)) {
         if isset(this.err) : return
-        write_sample_parts(this.buf, name, suffix, desc.label_names, values, extra_name, extra_value)
+        write_sample_parts(this.buf, name, suffix, this.const_names, this.const_values, desc.label_names, values, extra_name, extra_value)
         write_u64(this.buf, value)
+        if this.format == Format.openmetrics && isset(exemplar) {
+            write_exemplar(this.buf, exemplar)
+        }
         this.buf.write_byte('\n')
         this.maybe_flush()
+    }
+
+    fn write_eof() {
+        if isset(this.err) || this.format != Format.openmetrics : return
+        this.buf.write("# EOF\n")
+        this.maybe_flush()
+    }
+
+    fn bytes_written() uint {
+        if isset(this.sink) : return this.flushed_bytes + this.buf.length
+        return this.buf.length - this.start_bytes
     }
 
     fn maybe_flush() {
@@ -141,26 +221,44 @@ value STREAM_CHUNK_SIZE (4096)
             }
             done += n
         }
+        this.flushed_bytes += done
         this.buf.clear()
     }
 
-    fn finish() !io.IoError {
+    fn finish() uint !io.IoError {
         let sink = this.sink
         if isset(sink) && this.buf.length > 0 : this.flush_to(sink)
         let err = this.err
         if isset(err) : throw err
+        return this.bytes_written()
     }
+}
+
+fn strip_total_suffix(name: String) String {
+    if name.bytes > 6 && name.ends_with("_total") : return name.range(0, name.bytes - 6)
+    return name
+}
+
+fn ensure_total_suffix(name: String) String {
+    if name.ends_with("_total") : return name
+    return name + "_total"
+}
+
+fn strip_info_suffix(name: String) String {
+    if name.bytes > 5 && name.ends_with("_info") : return name.range(0, name.bytes - 5)
+    return name
+}
+
+fn ensure_info_suffix(name: String) String {
+    if name.ends_with("_info") : return name
+    return name + "_info"
 }
 
 fn write_help_type(out: ByteBuffer, name: String, help: String, kind: String) {
     out.write("# HELP ")
     out.write(name)
     out.write_byte(' ')
-    each help.view() as ch {
-        if ch == '\\' : out.write("\\\\")
-        else if ch == '\n' : out.write("\\n")
-        else : out.write_byte(ch)
-    }
+    write_help_escaped(out, help.view())
     out.write("\n# TYPE ")
     out.write(name)
     out.write_byte(' ')
@@ -168,18 +266,60 @@ fn write_help_type(out: ByteBuffer, name: String, help: String, kind: String) {
     out.write_byte('\n')
 }
 
-// Writes `name_suffix{labels,extra="value"} ` without the trailing value or newline
-fn write_sample_parts(out: ByteBuffer, name: String, suffix: String, label_names: local &[String], values: local &[String], extra_name: String, extra_value: String) {
+fn write_openmetrics_type_help(out: ByteBuffer, name: String, help: String, kind: String) {
+    out.write("# TYPE ")
+    out.write(name)
+    out.write_byte(' ')
+    out.write(kind)
+    out.write("\n# HELP ")
+    out.write(name)
+    out.write_byte(' ')
+    write_help_escaped(out, help.view())
+    out.write_byte('\n')
+}
+
+fn write_help_escaped(out: ByteBuffer, view: local &[u8]) {
+    let start: uint = 0
+    each view as ch, i {
+        if ch == '\\' || ch == '\n' {
+            if i > start : out.write(view.view(start, i - start))
+            if ch == '\\' : out.write("\\\\")
+            else : out.write("\\n")
+            start = i + 1
+        }
+    }
+    if start < view.length : out.write(view.view(start, view.length - start))
+}
+
+// Writes `name_suffix{const_labels,labels,extra="value"} ` without the trailing value or newline
+fn write_sample_parts(
+    out: ByteBuffer,
+    name: String,
+    suffix: String,
+    const_names: local &[String],
+    const_values: local &[String],
+    label_names: local &[String],
+    values: local &[String],
+    extra_name: String,
+    extra_value: String
+) {
     out.write(name)
     out.write(suffix)
-    if values.length > 0 || extra_name.bytes > 0 {
+    if const_names.length > 0 || values.length > 0 || extra_name.bytes > 0 {
         out.write_byte('{')
+        let wrote = false
+        each const_values as v, i {
+            if wrote : out.write_byte(',')
+            write_label(out, const_names[i], v)
+            wrote = true
+        }
         each values as v, i {
-            if i > 0 : out.write_byte(',')
+            if wrote : out.write_byte(',')
             write_label(out, label_names[i], v)
+            wrote = true
         }
         if extra_name.bytes > 0 {
-            if values.length > 0 : out.write_byte(',')
+            if wrote : out.write_byte(',')
             write_label(out, extra_name, extra_value)
         }
         out.write_byte('}')
@@ -190,13 +330,36 @@ fn write_sample_parts(out: ByteBuffer, name: String, suffix: String, label_names
 fn write_label(out: ByteBuffer, name: String, value: String) {
     out.write(name)
     out.write("=\"")
-    each value.view() as ch {
-        if ch == '\\' : out.write("\\\\")
-        else if ch == '"' : out.write("\\\"")
-        else if ch == '\n' : out.write("\\n")
-        else : out.write_byte(ch)
-    }
+    write_label_escaped(out, value.view())
     out.write_byte('"')
+}
+
+fn write_label_escaped(out: ByteBuffer, view: local &[u8]) {
+    let start: uint = 0
+    each view as ch, i {
+        if ch == '\\' || ch == '"' || ch == '\n' {
+            if i > start : out.write(view.view(start, i - start))
+            if ch == '\\' : out.write("\\\\")
+            else if ch == '"' : out.write("\\\"")
+            else : out.write("\\n")
+            start = i + 1
+        }
+    }
+    if start < view.length : out.write(view.view(start, view.length - start))
+}
+
+fn write_exemplar(out: ByteBuffer, ex: Exemplar) {
+    out.write(" # {")
+    each ex.label_values as v, i {
+        if i > 0 : out.write_byte(',')
+        write_label(out, ex.label_names[i], v)
+    }
+    out.write("} ")
+    write_value(out, ex.value)
+    if ex.timestamp > 0 {
+        out.write_byte(' ')
+        write_value(out, ex.timestamp)
+    }
 }
 
 fn write_value(out: ByteBuffer, value: f64) {

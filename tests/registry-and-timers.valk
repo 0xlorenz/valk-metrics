@@ -1,0 +1,327 @@
+use metrics
+use valk.crypto
+use valk.http
+use valk.thread
+use valk.time
+
+test "Registry namespace, subsystem, const_labels, and sub_registry" {
+    let root = metrics.Registry.new(
+        namespace: "myapp",
+        subsystem: "api",
+        const_labels: Map[String]{ "env" => "prod" }
+    )
+    let c = root.counter("requests_total", "Requests.", .{ "method" })
+    c.with(.{ "GET" }).add_u64(3)
+    assert(root.has("requests_total"))
+    assert(root.has("myapp_api_requests_total"))
+
+    let g = root.gauge("up", "Service up.")
+    g.set(1)
+
+    // Sub-registry shares storage, extends prefix and merges const_labels
+    let db = root.sub_registry("db", Map[String]{ "pool" => "primary" })
+    let q = db.counter("queries_total", "DB queries.")
+    q.inc()
+    assert(db.has("queries_total"))
+    assert(root.has("myapp_api_db_queries_total"))
+
+    // Duplicate across parent and sub-registry is caught
+    let dup = false
+    root.try_counter("db_queries_total", "Duplicate.") ! {
+        dup = match E : bool {
+            .duplicate_name => true
+            default => false
+        }
+    }
+    assert(dup)
+
+    // Metric label colliding with const_labels is rejected
+    let collide = false
+    root.try_counter("bad_lbl_total", "Bad.", .{ "env" }) ! {
+        collide = match E : bool {
+            .invalid_label => true
+            default => false
+        }
+    }
+    assert(collide)
+
+    let text = root.text()
+    assert(text.contains("myapp_api_requests_total{env=\"prod\",method=\"GET\"} 3\n"))
+    assert(text.contains("myapp_api_up{env=\"prod\"} 1\n"))
+    assert(text.contains("myapp_api_db_queries_total{env=\"prod\",pool=\"primary\"} 1\n") || text.contains("myapp_api_db_queries_total{pool=\"primary\",env=\"prod\"} 1\n"))
+
+    // Unregistering via sub-registry removes from shared storage
+    assert(db.unregister("queries_total"))
+    assert(!root.has("myapp_api_db_queries_total"))
+}
+
+test "Registry merge and collision rollback" {
+    let r1 = metrics.Registry.new(const_labels: Map[String]{ "svc" => "a" })
+    let r2 = metrics.Registry.new(const_labels: Map[String]{ "svc" => "b" })
+    let c1 = r1.counter("hits_a_total", "A.")
+    let c2 = r2.counter("hits_b_total", "B.")
+    c1.inc()
+    c2.add_u64(5)
+
+    r1.merge(r2)
+    // Live updates to c2 are reflected in r1
+    c2.inc()
+    let text = r1.text()
+    assert(text.contains("hits_a_total{svc=\"a\"} 1\n"))
+    assert(text.contains("hits_b_total{svc=\"b\"} 6\n"))
+
+    // Self-merge is a safe no-op
+    r1.merge(r1)
+
+    // Collision fails atomically without adding partial metrics
+    let r3 = metrics.Registry.new()
+    r3.counter("fresh_metric_total", "Fresh.").inc()
+    r3.counter("hits_a_total", "Collides.").inc()
+    let collided = false
+    r1.try_merge(r3) ! {
+        collided = match E : bool {
+            .duplicate_name => true
+            default => false
+        }
+    }
+    assert(collided)
+    assert(!r1.has("fresh_metric_total"))
+}
+
+test "Histogram Timer, Histogram.time, Gauge InProgressGuard, and Gauge.track" {
+    let r = metrics.Registry.new()
+    let h = r.histogram("work_seconds", "Work duration.")
+    let g = r.gauge("in_progress", "In progress.")
+
+    // Timer with defer observe + explicit observe (idempotent)
+    {
+        let timer = h.start_timer()
+        defer timer.observe()
+        time.sleep_ms(3)
+        assert(timer.elapsed() >= 0.002)
+        let d = timer.observe()
+        assert(d >= 0.002)
+    }
+    assert(h.count() == 1)
+
+    // Discarded timer does not observe
+    {
+        let timer = h.start_timer()
+        defer timer.observe()
+        timer.discard()
+    }
+    assert(h.count() == 1)
+
+    // Scoped local-fn time()
+    let box = Array[f64]{}
+    let elapsed = h.time(fn() {
+        box.append(1.0)
+        time.sleep_ms(2)
+    })
+    assert(box.length == 1 && elapsed >= 0.001)
+    assert(h.count() == 2)
+
+    // InProgressGuard with defer finish + explicit finish (idempotent)
+    {
+        let guard = g.track_in_progress()
+        defer guard.finish()
+        assert(g.value() == 1)
+        guard.finish()
+        assert(g.value() == 0)
+    }
+    assert(g.value() == 0)
+
+    // Scoped local-fn track()
+    let seen = Array[f64]{}
+    g.track(fn() {
+        seen.append(g.value())
+    })
+    assert(seen.length == 1 && seen[0] == 1)
+    assert(g.value() == 0)
+}
+
+test "Unlabeled and child reset() vs labeled clear()" {
+    let r = metrics.Registry.new()
+    let c = r.counter("unlbl_c", "C.")
+    c.add(4.5)
+    assert(c.value() == 4.5)
+    c.reset()
+    assert(c.value() == 0)
+
+    let g = r.gauge("unlbl_g", "G.")
+    g.set(99)
+    g.reset()
+    assert(g.value() == 0)
+
+    let h = r.histogram("unlbl_h", "H.", buckets: .{ 1.0, 5.0 })
+    h.observe(2.0)
+    assert(h.count() == 1)
+    h.reset()
+    assert(h.count() == 0 && h.sum() == 0)
+
+    // Child series reset vs parent clear
+    let lc = r.counter("lbl_c", "LC.", .{ "k" })
+    let child = lc.with(.{ "a" })
+    child.add_u64(10)
+    child.reset()
+    assert(child.value() == 0)
+    assert(lc.series_count() == 1)
+    lc.clear()
+    assert(lc.series_count() == 0)
+}
+
+test "Middleware skip and measure_sizes options" {
+    let r = metrics.Registry.new()
+    let skip_fn: atomic fn(http.Request)(bool) = fn(req: http.Request) bool {
+        return req.path == "/healthz"
+    }
+    let server = http.Server.new("127.0.0.1", 19792, fn(req: http.Request) http.Response {
+        if req.path == "/healthz" : return http.Response.text("ok")
+        return http.Response.text("hello world response body")
+    })
+    server.add_middleware(metrics.middleware(r, skip: skip_fn, measure_sizes: true))
+    let running = co server.start(1)
+    time.sleep_ms(20)
+
+    let hz = http.get("http://127.0.0.1:19792/healthz") !!
+    assert(hz.body == "ok")
+    let post = http.post("http://127.0.0.1:19792/echo", "payload123") !!
+    assert(post.status == 200)
+
+    let res = http.get("http://127.0.0.1:19792/metrics") !!
+    assert(res.body.contains("http_requests_total{method=\"POST\",status=\"200\"} 1\n"))
+    assert(!res.body.contains("method=\"GET\""))
+    assert(res.body.contains("http_request_size_bytes_sum{method=\"POST\",status=\"200\"} 10\n"))
+    assert(res.body.contains("http_response_size_bytes_sum{method=\"POST\",status=\"200\"} 25\n"))
+
+    server.shutdown()
+    await running !!
+}
+
+class PusherCapture {
+    method: String ("")
+    path: String ("")
+    auth: String ("")
+    content_type: String ("")
+    body: String ("")
+    custom: String ("")
+}
+
+test "Pusher client with basic auth, bearer auth, grouping, and OpenMetrics format" {
+    let cap: atomic Lock[PusherCapture] = Lock[PusherCapture].new(PusherCapture {}) !!
+    let server = http.Server.new("127.0.0.1", 19793, fn(req: http.Request) http.Response {
+        lock cap as c {
+            c.method = req.method
+            c.path = req.path
+            c.auth = req.header("authorization") ! ""
+            c.content_type = req.header("content-type") ! ""
+            c.body = req.body
+            c.custom = req.header("x-tenant") ! ""
+        }
+        return http.Response.empty(200)
+    })
+    let running = co server.start(1)
+    time.sleep_ms(20)
+
+    let r = metrics.Registry.new()
+    r.counter("batch_jobs_total", "Jobs.").add_u64(4)
+
+    let pusher = metrics.Pusher.new("http://127.0.0.1:19793", "etl", r)
+        .grouping("instance", "node-1")
+        .basic_auth("alice", "s3cr3t")
+        .header("X-Tenant", "acme")
+        .format(metrics.Format.openmetrics)
+        .timeout(5000)
+
+    pusher.push() ! {
+        assert(false)
+        return
+    }
+    let expected_basic = "Basic " + crypto.base64_encode("alice:s3cr3t")
+    lock cap as c {
+        assert(c.method == "PUT")
+        assert(c.path == "/metrics/job/etl/instance/node-1")
+        assert(c.auth == expected_basic)
+        assert(c.content_type == metrics.OPENMETRICS_CONTENT_TYPE)
+        assert(c.custom == "acme")
+        assert(c.body.ends_with("# EOF\n"))
+    }
+
+    pusher.bearer_auth("tok_xyz").push_add() ! assert(false)
+    lock cap as c {
+        assert(c.method == "POST")
+        assert(c.auth == "Bearer tok_xyz")
+    }
+
+    pusher.delete() ! assert(false)
+    lock cap as c {
+        assert(c.method == "DELETE")
+        assert(c.auth == "Bearer tok_xyz")
+    }
+
+    server.shutdown()
+    await running !!
+}
+
+test "Process threads metric and fallible process/gc registration" {
+    let r = metrics.Registry.new()
+    r.try_add_process_metrics() ! assert(false)
+    r.try_add_gc_metrics() ! assert(false)
+
+    // Duplicate process/gc registration throws .duplicate_name
+    let dup_p = false
+    r.try_add_process_metrics() ! {
+        dup_p = match E : bool {
+            .duplicate_name => true
+            default => false
+        }
+    }
+    assert(dup_p)
+
+    let dup_g = false
+    r.try_add_gc_metrics() ! {
+        dup_g = match E : bool {
+            .duplicate_name => true
+            default => false
+        }
+    }
+    assert(dup_g)
+
+    #if OS == "linux"
+    let text = r.text()
+    assert(text.contains("process_threads "))
+    #end
+}
+
+test "Multi-threaded StateSet, timers, guards, and exemplars" {
+    let r = metrics.Registry.new()
+    let ss = r.state_set("mt_state", "State.", .{ "a", "b", "c" }, .{ "w" })
+    let h = r.histogram("mt_timer_h", "Timer H.", buckets: .{ 0.01, 0.1, 1.0 })
+    let g = r.gauge("mt_in_flight", "In flight.")
+    let c = r.counter("mt_ex_total", "Ex.")
+
+    let threads = Array[thread.Thread[void]].new()
+    each 0..4 as wi {
+        let lbl = "w" + wi.to_string()
+        threads.append(thread.start(fn() {
+            let child = ss.with(.{ lbl })
+            each 0..200 as i {
+                let guard = g.track_in_progress()
+                defer guard.finish()
+                let t = h.start_timer()
+                defer t.observe()
+                child.set(i % 2 == 0 ? "b" : "c")
+                if i % 50 == 0 {
+                    c.inc_with_exemplar(Map[String]{ "worker" => lbl })
+                } else {
+                    c.inc()
+                }
+            }
+        }) !!)
+    }
+    each threads as th : th.await()
+    assert(g.value() == 0)
+    assert(h.count() == 800)
+    assert(c.value() == 800)
+    assert(r.openmetrics().contains("# {worker=\"w"))
+}

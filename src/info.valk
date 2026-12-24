@@ -1,0 +1,206 @@
+
+// The series this thread looked up, by label hash and metric
+global stateset_cache: HashMap[uint, atomic StateSet] (.{})
+
+class InfoData {
+    names: Array[String] (.{})
+    values: Array[String] (.{})
+}
+
+/// Exposes static or rarely-changing metadata labels (such as build version, commit, or
+/// runtime details) with constant value `1`.
+///
+/// In OpenMetrics 1.0 format (`Format.openmetrics`), emits native `# TYPE <base> info`
+/// with sample `<base>_info{...} 1`. In Prometheus 0.0.4 format, emits
+/// `# TYPE <base>_info gauge` with sample `<base>_info{...} 1`.
++ class Info is Collector {
+    desc: atomic Desc
+    sample_name: String
+    data: atomic Lock[InfoData]
+
+    /// Replaces the info metric's key-value labels. Panics if any label name is invalid.
+    + fn set(labels: Map[String]) {
+        this.try_set(labels) ! panic(metrics_error_message(this.desc.name, E))
+    }
+
+    /// Fallible version of `set`; throws `.invalid_label` if any label name is invalid.
+    + fn try_set(labels: Map[String]) !MetricsError {
+        let names = Array[String].new(labels.length)
+        let values = Array[String].new(labels.length)
+        each labels as v, k {
+            if !valid_name(k, false) || k.starts_with("__") : throw .invalid_label
+            each this.desc.const_label_names as cn {
+                if k == cn : throw .invalid_label
+            }
+            names.append(k)
+            values.append(v)
+        }
+        lock this.data as d {
+            d.names = names
+            d.values = values
+        }
+    }
+
+    /// Returns a copy of the current key-value labels.
+    + fn get() Map[String] {
+        let out = Map[String]{}
+        lock this.data as d {
+            each d.names as name, i : out.set(name, d.values[i])
+        }
+        return out
+    }
+
+    /// Writes this info metric to `out`.
+    + fn collect(out: Encoder) {
+        let names = Array[String]{}
+        let values = Array[String]{}
+        lock this.data as d {
+            names.increase_size(d.names.length)
+            values.increase_size(d.values.length)
+            each d.names as n, i {
+                names.append(n)
+                values.append(d.values[i])
+            }
+        }
+        if out.is_openmetrics() {
+            out.header(this.desc.name, this.desc.help, "info")
+        } else {
+            out.header(this.sample_name, this.desc.help, "gauge")
+        }
+        out.sample_u64(this.sample_name, 1, names, values)
+    }
+}
+
+/// Exposes a discrete set of mutually exclusive states (an enum), where exactly one
+/// state has value `1` and all others have value `0`.
+///
+/// In OpenMetrics 1.0 format (`Format.openmetrics`), emits native `# TYPE <name> stateset`.
+/// In Prometheus 0.0.4 format, emits `# TYPE <name> gauge`. State transitions use a single
+/// lock-free atomic store.
++ class StateSet is Collector {
+    desc: atomic Desc
+    children: ?atomic Lock[Children[StateSet]] (null)
+    labels: &[String] ([String]{})
+    removed: u8 (0)
+    pad: [u64 x 8] (@undefined)
+    active: uint (0)
+    pad_after: [u64 x 8] (@undefined)
+
+    /// Sets the active state to `state`. Panics on a labeled parent metric or unknown state.
+    + fn set(state: String) {
+        this.try_set(state) ! panic(metrics_error_message(this.desc.name, E))
+    }
+
+    /// Fallible version of `set`; throws `.missing_labels` on a labeled parent metric or
+    /// `.invalid_state` when `state` is not in the configured state list.
+    + fn try_set(state: String) !MetricsError {
+        if isset(this.children) : throw .missing_labels
+        each this.desc.states as s, i {
+            if s == state {
+                atomic_store(this.active, i)
+                return
+            }
+        }
+        throw .invalid_state
+    }
+
+    /// Returns the name of the currently active state.
+    + fn state() String {
+        if isset(this.children) : no_labels(this.desc)
+        let idx = atomic_load(this.active)
+        if idx < this.desc.states.length : return this.desc.states[idx]
+        return ""
+    }
+
+    /// Returns the configured list of valid state names.
+    + fn states() Array[String] {
+        let out = Array[String].new(this.desc.states.length)
+        each this.desc.states as s : out.append(s)
+        return out
+    }
+
+    /// Returns the series for these label values, creating it on first use.
+    + fn with(values: local &[String]) atomic StateSet {
+        return find_child[StateSet](stateset_cache, this.children, this.desc, values)
+    }
+
+    /// Fallible version of `with`; throws `MetricsError` instead of panicking.
+    + fn try_with(values: local &[String]) atomic StateSet !MetricsError {
+        return try_find_child[StateSet](stateset_cache, this.children, this.desc, values) !>
+    }
+
+    /// Removes the labeled series for `values`, returning `true` if it existed.
+    + fn remove(values: local &[String]) bool {
+        return remove_child[StateSet](stateset_cache, this.children, this.desc, values)
+    }
+
+    /// Removes all labeled series from a labeled metric. Panics on an unlabeled metric
+    /// or child series.
+    + fn clear() {
+        reset_children[StateSet](stateset_cache, this.children, this.desc)
+    }
+
+    /// On a labeled parent metric, removes all labeled series; on an unlabeled stateset
+    /// or child series, resets the active state to the first configured state.
+    + fn reset() {
+        if isset(this.children) {
+            reset_children[StateSet](stateset_cache, this.children, this.desc)
+            return
+        }
+        atomic_store(this.active, 0)
+    }
+
+    /// Returns the number of active series (1 for an unlabeled stateset or child series).
+    + fn series_count() uint {
+        return count_series[StateSet](this.children)
+    }
+
+    fn is_removed() bool {
+        return atomic_load(this.removed) != 0
+    }
+
+    fn mark_removed() {
+        atomic_store(this.removed, 1)
+    }
+
+    static fn new_child(desc: atomic Desc, labels: &[String]) StateSet {
+        return StateSet { desc: desc, labels: labels }
+    }
+
+    /// Writes this stateset and all of its series to `out`.
+    + fn collect(out: Encoder) {
+        out.write_header(this.desc)
+        let children = this.children
+        if !isset(children) {
+            this.write_series(out)
+            return
+        }
+        let list = Array[atomic StateSet].new()
+        lock children as c {
+            list.increase_size(c.list.length)
+            each c.list as child : list.append(child)
+        }
+        each list as child : child.write_series(out)
+    }
+
+    fn write_series(out: Encoder) {
+        let desc = this.desc
+        let cur = atomic_load(this.active)
+        each desc.states as s, i {
+            let v: u64 = i == cur ? 1 : 0
+            out.write_sample_u64(desc.name, "", desc, this.labels, desc.name, s, v)
+        }
+    }
+}
+
+fn check_states_checked(states: local &[String]) Array[String] !MetricsError {
+    if states.length == 0 : throw .invalid_states
+    let out = Array[String].new(states.length)
+    each states as s, i {
+        each states as other, j {
+            if j < i && s == other : throw .invalid_states
+        }
+        out.append(s)
+    }
+    return out
+}

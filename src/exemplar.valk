@@ -1,0 +1,129 @@
+use valk.time
+
+// OpenMetrics 1.0 limits exemplar label names + values to 128 runes/bytes total.
+value EXEMPLAR_MAX_LEN (128)
+
+/// An OpenMetrics 1.0 exemplar attached to a counter or histogram bucket sample.
+///
+/// Exemplars are emitted only in OpenMetrics 1.0 output (`Format.openmetrics`) and omitted
+/// in Prometheus 0.0.4 output.
++ struct Exemplar {
+    /// Exemplar label names (in order).
+    + label_names: Array[String]
+    /// Exemplar label values (matching `label_names`).
+    + label_values: Array[String]
+    /// Observed value (increment amount for counters, observation for histograms).
+    + value: f64
+    /// Unix timestamp in seconds when the exemplar was recorded.
+    + timestamp: f64
+}
+
+class ExemplarEntry {
+    series_labels: atomic &[String]
+    bucket: uint
+    exemplar: Exemplar
+}
+
+class ExemplarStore {
+    entries: Array[ExemplarEntry] (.{})
+}
+
+fn new_exemplar_store() atomic Lock[ExemplarStore] {
+    let l: atomic Lock[ExemplarStore] = Lock[ExemplarStore].new(ExemplarStore {}) ! panic("Cannot create exemplar lock")
+    return l
+}
+
+fn make_exemplar_checked(labels: Map[String], value: f64) Exemplar !MetricsError {
+    if value != value || value.is_infinite() : throw .invalid_exemplar
+    let names = Array[String].new(labels.length)
+    let values = Array[String].new(labels.length)
+    let total_len: uint = 0
+    each labels as v, k {
+        if !valid_name(k, false) || k.starts_with("__") : throw .invalid_exemplar
+        total_len += k.bytes + v.bytes
+        if total_len > EXEMPLAR_MAX_LEN : throw .invalid_exemplar
+        names.append(k)
+        values.append(v)
+    }
+    return Exemplar {
+        label_names: names
+        label_values: values
+        value: value
+        timestamp: time.unix_ns().to(f64) / 1e9
+    }
+}
+
+fn store_exemplar(desc: atomic Desc, series_labels: local &[String], bucket: uint, ex: Exemplar) {
+    lock desc.exemplars as store {
+        each store.entries as entry {
+            if entry.bucket == bucket && labels_equal(entry.series_labels, series_labels) {
+                entry.exemplar = ex
+                atomic_store(desc.has_exemplars, 1)
+                return
+            }
+        }
+        let sl: atomic &[String] = copy_labels(series_labels)
+        store.entries.append(ExemplarEntry {
+            series_labels: sl
+            bucket: bucket
+            exemplar: ex
+        })
+    }
+    atomic_store(desc.has_exemplars, 1)
+}
+
+fn get_exemplar(desc: atomic Desc, series_labels: local &[String], bucket: uint) ?Exemplar {
+    if atomic_load(desc.has_exemplars) == 0 : return null
+    let found = false
+    let names = Array[String].new()
+    let values = Array[String].new()
+    let val: f64 = 0
+    let ts: f64 = 0
+    lock desc.exemplars as store {
+        each store.entries as entry {
+            if entry.bucket == bucket && labels_equal(entry.series_labels, series_labels) {
+                found = true
+                let ex = entry.exemplar
+                names.increase_size(ex.label_names.length)
+                values.increase_size(ex.label_values.length)
+                each ex.label_names as n, i {
+                    names.append(n)
+                    values.append(ex.label_values[i])
+                }
+                val = ex.value
+                ts = ex.timestamp
+                break
+            }
+        }
+    }
+    if !found : return null
+    return Exemplar {
+        label_names: names
+        label_values: values
+        value: val
+        timestamp: ts
+    }
+}
+
+fn remove_exemplars_for(desc: atomic Desc, series_labels: local &[String]) {
+    if atomic_load(desc.has_exemplars) == 0 : return
+    lock desc.exemplars as store {
+        let i: uint = 0
+        while i < store.entries.length {
+            if labels_equal(store.entries[i].series_labels, series_labels) {
+                store.entries.remove(i)
+            } else {
+                i++
+            }
+        }
+        if store.entries.length == 0 : atomic_store(desc.has_exemplars, 0)
+    }
+}
+
+fn clear_exemplars(desc: atomic Desc) {
+    if atomic_load(desc.has_exemplars) == 0 : return
+    lock desc.exemplars as store {
+        store.entries.clear()
+    }
+    atomic_store(desc.has_exemplars, 0)
+}

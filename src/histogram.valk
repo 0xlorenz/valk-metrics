@@ -8,6 +8,72 @@ use valk.math
 // The series this thread looked up, by label hash and metric
 global histogram_cache: HashMap[uint, atomic Histogram] (.{})
 
+/// Timer started by `Histogram.start_timer()` or `Summary.start_timer()`.
+///
+/// Designed for both explicit and deferred timing:
+/// ```valk
+/// let timer = latency.start_timer()
+/// defer timer.observe()
+/// ```
++ class Timer {
+    start_ns: uint
+    histogram: ?Histogram (null)
+    summary: ?Summary (null)
+    done: bool (false)
+    recorded: f64 (0)
+
+    /// Returns elapsed seconds since the timer was started without recording an observation.
+    + fn elapsed() f64 {
+        let now = time.mono_ns()
+        return now > this.start_ns ? (now - this.start_ns).to(f64) / 1e9 : 0.0
+    }
+
+    /// Records the elapsed seconds into the target histogram or summary and returns them.
+    ///
+    /// Subsequent calls return the recorded duration without observing again, so
+    /// `defer timer.observe()` is safe even after an explicit call.
+    + fn observe() f64 {
+        if this.done : return this.recorded
+        this.done = true
+        let d = this.elapsed()
+        this.recorded = d
+        let h = this.histogram
+        if isset(h) {
+            h.observe(d)
+            return d
+        }
+        let s = this.summary
+        if isset(s) {
+            s.observe(d)
+        }
+        return d
+    }
+
+    /// Records the elapsed seconds into the target histogram with an OpenMetrics 1.0
+    /// exemplar and returns the duration.
+    + fn observe_with_exemplar(exemplar_labels: Map[String]) f64 {
+        if this.done : return this.recorded
+        this.done = true
+        let d = this.elapsed()
+        this.recorded = d
+        let h = this.histogram
+        if isset(h) {
+            h.observe_with_exemplar(d, exemplar_labels)
+            return d
+        }
+        let s = this.summary
+        if isset(s) {
+            s.observe(d)
+        }
+        return d
+    }
+
+    /// Cancels the timer so a subsequent or deferred `observe()` does nothing.
+    + fn discard() {
+        this.done = true
+    }
+}
+
 /// Counts observations, such as request durations or response sizes, in buckets.
 ///
 /// Made with `metrics.histogram` or `Registry.histogram`. The output has a cumulative
@@ -18,9 +84,9 @@ global histogram_cache: HashMap[uint, atomic Histogram] (.{})
 /// ```valk
 /// shared latency: atomic metrics.Histogram (metrics.histogram("app_job_seconds", "Time spent per job."))
 ///
-/// let start = time.mono_ns()
+/// let timer = latency.start_timer()
+/// defer timer.observe()
 /// run_job()
-/// latency.observe_since(start)
 /// ```
 + class Histogram is Collector {
     desc: atomic Desc
@@ -49,6 +115,29 @@ global histogram_cache: HashMap[uint, atomic Histogram] (.{})
         atomic(this.total + value)
     }
 
+    /// Records one observation and attaches an OpenMetrics 1.0 exemplar to the matching
+    /// bucket. Panics on a labeled parent metric or invalid exemplar labels.
+    + fn observe_with_exemplar(value: f64, exemplar_labels: Map[String]) {
+        this.try_observe_with_exemplar(value, exemplar_labels) ! panic(metrics_error_message(this.desc.name, E))
+    }
+
+    /// Fallible version of `observe_with_exemplar`.
+    + fn try_observe_with_exemplar(value: f64, exemplar_labels: Map[String]) !MetricsError {
+        if isset(this.children) : throw .missing_labels
+        let ex = make_exemplar_checked(exemplar_labels, value) !>
+        let bounds = this.desc.bounds
+        let lo: uint = 0
+        let hi = bounds.length
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if value <= bounds[mid] : hi = mid
+            else : lo = mid + 1
+        }
+        atomic(this.counts[lo] + 1)
+        atomic(this.total + value)
+        store_exemplar(this.desc, this.labels, lo, ex)
+    }
+
     /// Records the seconds since `start_ns`, a reading of `time.mono_ns()`.
     ///
     /// Clamps to `0.0` if `start_ns` is in the future.
@@ -58,18 +147,38 @@ global histogram_cache: HashMap[uint, atomic Histogram] (.{})
         this.observe(elapsed)
     }
 
+    /// Starts a monotonic `Timer` that records elapsed seconds into this histogram when
+    /// `timer.observe()` is called.
+    + fn start_timer() Timer {
+        if isset(this.children) : no_labels(this.desc)
+        return Timer { start_ns: time.mono_ns(), histogram: this }
+    }
+
+    /// Runs `work`, observes its elapsed duration in seconds, and returns the duration
+    /// without allocating a closure.
+    + fn time(work: local fn()()) f64 {
+        let timer = this.start_timer()
+        defer timer.observe()
+        work()
+        return timer.observe()
+    }
+
     /// Returns the number of observations.
     + fn count() u64 {
         if isset(this.children) : no_labels(this.desc)
         let n: u64 = 0
-        each this.counts as c : n += c
+        let i: uint = 0
+        while i < this.counts.length {
+            n += atomic_load(this.counts[i])
+            i++
+        }
         return n
     }
 
     /// Returns the sum of all observations.
     + fn sum() f64 {
         if isset(this.children) : no_labels(this.desc)
-        return this.total
+        return atomic_load(this.total)
     }
 
     /// Returns the cumulative bucket counts in order of the configured upper bounds,
@@ -78,9 +187,11 @@ global histogram_cache: HashMap[uint, atomic Histogram] (.{})
         if isset(this.children) : no_labels(this.desc)
         let result = Array[u64].new(this.counts.length)
         let n: u64 = 0
-        each this.counts as c {
-            n += c
+        let i: uint = 0
+        while i < this.counts.length {
+            n += atomic_load(this.counts[i])
             result.append(n)
+            i++
         }
         return result
     }
@@ -108,10 +219,26 @@ global histogram_cache: HashMap[uint, atomic Histogram] (.{})
         return remove_child[Histogram](histogram_cache, this.children, this.desc, values)
     }
 
-    /// Removes all labeled series from this metric, freeing their memory and cardinality
-    /// slots. Panics on an unlabeled metric or a child series.
-    + fn reset() {
+    /// Removes all labeled series from a labeled metric, freeing their memory and
+    /// cardinality slots. Panics on an unlabeled metric or a child series.
+    + fn clear() {
         reset_children[Histogram](histogram_cache, this.children, this.desc)
+    }
+
+    /// On a labeled parent metric, removes all labeled series; on an unlabeled histogram
+    /// or child series, zeroes all bucket counts and the sum.
+    + fn reset() {
+        if isset(this.children) {
+            reset_children[Histogram](histogram_cache, this.children, this.desc)
+            return
+        }
+        let i: uint = 0
+        while i < this.counts.length {
+            atomic_store(this.counts[i], 0)
+            i++
+        }
+        atomic_store(this.total, 0.0)
+        remove_exemplars_for(this.desc, this.labels)
     }
 
     /// Returns the number of active series (1 for an unlabeled histogram or child series).
@@ -150,13 +277,17 @@ global histogram_cache: HashMap[uint, atomic Histogram] (.{})
     fn write_series(out: Encoder) {
         let desc = this.desc
         let bounds = desc.bounds
+        let om = out.is_openmetrics()
         let n: u64 = 0
-        each this.counts as count, i {
-            n += count
+        let i: uint = 0
+        while i < this.counts.length {
+            n += atomic_load(this.counts[i])
             let le = i < bounds.length ? desc.bound_texts[i] : "+Inf"
-            out.write_sample_u64(desc.name, "_bucket", desc, this.labels, "le", le, n)
+            let ex = om ? get_exemplar(desc, this.labels, i) : null
+            out.write_sample_u64(desc.name, "_bucket", desc, this.labels, "le", le, n, ex)
+            i++
         }
-        out.write_sample(desc.name, "_sum", desc, this.labels, "", "", this.total)
+        out.write_sample(desc.name, "_sum", desc, this.labels, "", "", atomic_load(this.total))
         out.write_sample_u64(desc.name, "_count", desc, this.labels, "", "", n)
     }
 }

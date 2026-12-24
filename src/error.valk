@@ -3,10 +3,17 @@ use valk.http
 /// Error returned by fallible metric registration and lookup operations.
 ///
 /// - `invalid_name`: metric name is empty or contains invalid characters.
-/// - `invalid_label`: label name is invalid, starts with `__`, is duplicated, or is `le` on a histogram.
+/// - `invalid_label`: label name is invalid, starts with `__`, is duplicated, collides with
+///   a registry constant label, or is a reserved label (`le`, `quantile`, or a stateset's own name).
 /// - `invalid_buckets`: histogram bucket bounds contain NaN, `-Inf`, are not strictly increasing,
 ///   or have bounds after `+Inf`.
-/// - `duplicate_name`: a metric or histogram sample suffix with that name is already registered.
+/// - `invalid_quantiles`: summary quantiles contain NaN, values outside `[0, 1]`, or duplicates,
+///   or the sliding window configuration is invalid.
+/// - `invalid_states`: stateset has an empty or duplicate state list.
+/// - `invalid_state`: unknown state name passed to `StateSet.try_set()`.
+/// - `invalid_exemplar`: exemplar label name is invalid or total label length exceeds 128 bytes.
+/// - `duplicate_name`: a metric or reserved suffix (`_bucket`, `_sum`, `_count`, `_info`) with
+///   that name is already registered.
 /// - `type_mismatch`: `get_or_create_*` found an existing metric with a different type or label set.
 /// - `missing_labels`: an operation requires label values or at least one metric name.
 /// - `unexpected_labels`: `with()` / `try_with()` was called on an unlabeled metric or an already-labeled series.
@@ -17,6 +24,10 @@ use valk.http
     invalid_name
     invalid_label
     invalid_buckets
+    invalid_quantiles
+    invalid_states
+    invalid_state
+    invalid_exemplar
     duplicate_name
     type_mismatch
     missing_labels
@@ -30,6 +41,10 @@ use valk.http
             .invalid_name => "invalid_name"
             .invalid_label => "invalid_label"
             .invalid_buckets => "invalid_buckets"
+            .invalid_quantiles => "invalid_quantiles"
+            .invalid_states => "invalid_states"
+            .invalid_state => "invalid_state"
+            .invalid_exemplar => "invalid_exemplar"
             .duplicate_name => "duplicate_name"
             .type_mismatch => "type_mismatch"
             .missing_labels => "missing_labels"

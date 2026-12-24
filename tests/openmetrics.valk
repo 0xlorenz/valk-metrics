@@ -1,0 +1,241 @@
+use metrics
+use valk.compress
+use valk.http
+use valk.io
+use valk.time
+
+class ByteCounterWriter is io.Writer {
+    buf: ByteBuffer (ByteBuffer.new(256))
+    chunks: uint (0)
+
+    + fn write(data: local &[u8]) uint !io.IoError {
+        this.chunks++
+        this.buf.write(data)
+        return data.length
+    }
+}
+
+test "OpenMetrics 1.0 format, counter _total normalization, and # EOF" {
+    let r = metrics.Registry.new()
+    let c1 = r.counter("http_requests_total", "HTTP requests.")
+    c1.add_u64(12)
+    let c2 = r.counter("raw_jobs", "Raw jobs.")
+    c2.add_u64(3)
+    let g = r.gauge("queue_depth", "Queue depth.")
+    g.set(4)
+    r.counter_fn("cb_events", "Callback counter.", fn() f64 { return 9 })
+
+    // Prometheus 0.0.4 output
+    let prom = r.text()
+    assert(!prom.contains("# EOF"))
+    assert(prom.contains("# HELP http_requests_total HTTP requests.\n# TYPE http_requests_total counter\nhttp_requests_total 12\n"))
+    assert(prom.contains("# HELP raw_jobs Raw jobs.\n# TYPE raw_jobs counter\nraw_jobs 3\n"))
+    assert(prom.contains("cb_events 9\n"))
+
+    // OpenMetrics 1.0 output
+    let om = r.openmetrics()
+    assert(om.ends_with("# EOF\n"))
+    assert(om.contains("# TYPE http_requests counter\n# HELP http_requests HTTP requests.\nhttp_requests_total 12\n"))
+    assert(om.contains("# TYPE raw_jobs counter\n# HELP raw_jobs Raw jobs.\nraw_jobs_total 3\n"))
+    assert(om.contains("# TYPE queue_depth gauge\n# HELP queue_depth Queue depth.\nqueue_depth 4\n"))
+    assert(om.contains("# TYPE cb_events counter\n# HELP cb_events Callback counter.\ncb_events_total 9\n"))
+
+    // encode_into returns exact byte count for both ByteBuffer and custom io.Writer
+    let buf = ByteBuffer.new(256)
+    let n1 = r.encode_into(buf, metrics.Format.openmetrics) ! {
+        assert(false)
+        return
+    }
+    assert(n1 == om.bytes)
+    assert(buf.to_string() == om)
+
+    let cw = ByteCounterWriter {}
+    let n2 = r.encode_into(cw, metrics.Format.openmetrics) ! {
+        assert(false)
+        return
+    }
+    assert(n2 == om.bytes)
+    assert(cw.buf.to_string() == om)
+}
+
+test "Info and StateSet metrics in Prometheus 0.0.4 and OpenMetrics 1.0" {
+    let r = metrics.Registry.new()
+    let build = r.info("app_build", "Build metadata.", Map[String]{ "version" => "1.2.3", "env" => "prod" })
+    let cur = build.get()
+    assert((cur.get("version") ! "") == "1.2.3")
+
+    // Update info labels
+    build.set(Map[String]{ "version" => "1.2.4" })
+    assert((build.get().get("version") ! "") == "1.2.4")
+
+    // Info with _info suffix already present normalizes cleanly
+    r.info("runtime_info", "Runtime info.", Map[String]{ "lang" => "valk" })
+
+    // StateSet unlabeled and labeled
+    let mode = r.state_set("service_mode", "Service mode.", .{ "starting", "ready", "draining" })
+    assert(mode.state() == "starting")
+    mode.set("ready")
+    assert(mode.state() == "ready")
+    assert(mode.states().length == 3)
+
+    let worker = r.state_set("worker_state", "Worker state.", .{ "idle", "busy" }, .{ "id" })
+    worker.with(.{ "w1" }).set("busy")
+    assert(worker.with(.{ "w1" }).state() == "busy")
+    assert(worker.series_count() == 1)
+
+    // Prometheus 0.0.4 maps info and stateset to gauge
+    let prom = r.text()
+    assert(prom.contains("# HELP app_build_info Build metadata.\n# TYPE app_build_info gauge\napp_build_info{version=\"1.2.4\"} 1\n"))
+    assert(prom.contains("# HELP runtime_info Runtime info.\n# TYPE runtime_info gauge\nruntime_info{lang=\"valk\"} 1\n"))
+    assert(prom.contains("# TYPE service_mode gauge\n"))
+    assert(prom.contains("service_mode{service_mode=\"starting\"} 0\n"))
+    assert(prom.contains("service_mode{service_mode=\"ready\"} 1\n"))
+    assert(prom.contains("service_mode{service_mode=\"draining\"} 0\n"))
+    assert(prom.contains("worker_state{id=\"w1\",worker_state=\"idle\"} 0\n"))
+    assert(prom.contains("worker_state{id=\"w1\",worker_state=\"busy\"} 1\n"))
+
+    // OpenMetrics 1.0 uses native info and stateset types
+    let om = r.openmetrics()
+    assert(om.contains("# TYPE app_build info\n# HELP app_build Build metadata.\napp_build_info{version=\"1.2.4\"} 1\n"))
+    assert(om.contains("# TYPE runtime info\n# HELP runtime Runtime info.\nruntime_info{lang=\"valk\"} 1\n"))
+    assert(om.contains("# TYPE service_mode stateset\n"))
+    assert(om.contains("# TYPE worker_state stateset\n"))
+    assert(om.ends_with("# EOF\n"))
+
+    // Reset and remove on StateSet
+    mode.reset()
+    assert(mode.state() == "starting")
+    assert(worker.remove(.{ "w1" }))
+    assert(worker.series_count() == 0)
+
+    // Validation errors
+    let bad_state = false
+    mode.try_set("unknown") ! {
+        bad_state = match E : bool {
+            .invalid_state => true
+            default => false
+        }
+    }
+    assert(bad_state)
+
+    let empty_states = false
+    r.try_state_set("bad_ss", "Bad.", Array[String]{}) ! {
+        empty_states = match E : bool {
+            .invalid_states => true
+            default => false
+        }
+    }
+    assert(empty_states)
+
+    let dup_states = false
+    r.try_state_set("bad_ss2", "Bad.", .{ "a", "a" }) ! {
+        dup_states = match E : bool {
+            .invalid_states => true
+            default => false
+        }
+    }
+    assert(dup_states)
+
+    let collide_lbl = false
+    r.try_state_set("my_state", "Bad.", .{ "a" }, .{ "my_state" }) ! {
+        collide_lbl = match E : bool {
+            .invalid_label => true
+            default => false
+        }
+    }
+    assert(collide_lbl)
+}
+
+test "OpenMetrics 1.0 exemplars on Counter and Histogram" {
+    let r = metrics.Registry.new()
+    let c = r.counter("orders_total", "Orders.", .{ "region" })
+    c.with(.{ "eu" }).inc_with_exemplar(Map[String]{ "trace_id" => "abc123" })
+    c.with(.{ "eu" }).add_with_exemplar(2.0, Map[String]{ "trace_id" => "def456" })
+    assert(c.with(.{ "eu" }).value() == 3.0)
+
+    let h = r.histogram("req_seconds", "Req.", buckets: .{ 0.1, 1.0 })
+    h.observe_with_exemplar(0.05, Map[String]{ "trace_id" => "h1" })
+    let t = h.start_timer()
+    t.observe_with_exemplar(Map[String]{ "trace_id" => "h2" })
+    assert(h.count() == 2)
+
+    // Prometheus 0.0.4 omits exemplars
+    let prom = r.text()
+    assert(!prom.contains("trace_id"))
+
+    // OpenMetrics 1.0 includes exemplars
+    let om = r.openmetrics()
+    assert(om.contains("orders_total{region=\"eu\"} 3 # {trace_id=\"def456\"} 2 "))
+    assert(om.contains("req_seconds_bucket{le=\"0.1\"} 2 # {trace_id=\"h2\"} "))
+
+    // Exemplar validation: > 128 bytes rejected
+    let long_val = "x".repeat(130)
+    let too_long = false
+    h.try_observe_with_exemplar(0.5, Map[String]{ "trace_id" => long_val }) ! {
+        too_long = match E : bool {
+            .invalid_exemplar => true
+            default => false
+        }
+    }
+    assert(too_long)
+
+    // Removing series cleans up its exemplar
+    assert(c.remove(.{ "eu" }))
+    c.with(.{ "eu" }).inc()
+    assert(!r.openmetrics().contains("def456"))
+}
+
+test "Encoder.unit emits # UNIT only in OpenMetrics 1.0" {
+    let r = metrics.Registry.new()
+    r.collect_fn(.{ "disk_read_bytes" }, fn(out: metrics.Encoder) {
+        out.header("disk_read_bytes", "Bytes read.", "counter")
+        out.unit("disk_read_bytes", "bytes")
+        out.sample_u64("disk_read_bytes_total", 4096)
+    })
+    assert(!r.text().contains("# UNIT"))
+    assert(r.openmetrics().contains("# UNIT disk_read_bytes bytes\n"))
+}
+
+test "HTTP content negotiation for OpenMetrics 1.0 and gzip" {
+    let r = metrics.Registry.new()
+    r.counter("neg_requests_total", "Negotiated.").add_u64(5)
+    r.info("neg_build", "Build.", Map[String]{ "v" => "1" })
+
+    let server = http.Server.new("127.0.0.1", 19791, metrics.handler(r))
+    let running = co server.start(1)
+    time.sleep_ms(20)
+
+    // Default / text/plain -> Prometheus 0.0.4
+    let res_prom = http.get("http://127.0.0.1:19791/metrics") !!
+    assert((res_prom.headers.get("content-type") ! "") == metrics.CONTENT_TYPE)
+    assert(!res_prom.body.contains("# EOF"))
+
+    // OpenMetrics Accept header (like Prometheus scraper sends) -> OpenMetrics 1.0
+    let om_hdrs = http.Headers.new()
+    om_hdrs.set("Accept", "application/openmetrics-text;version=1.0.0;q=0.6,text/plain;version=0.0.4;q=0.3,*/*;q=0.1")
+    let res_om = http.get("http://127.0.0.1:19791/metrics", http.Options { headers: om_hdrs }) !!
+    assert(res_om.status == 200)
+    assert((res_om.headers.get("content-type") ! "") == metrics.OPENMETRICS_CONTENT_TYPE)
+    assert(res_om.body.contains("# TYPE neg_requests counter\n"))
+    assert(res_om.body.contains("# TYPE neg_build info\n"))
+    assert(res_om.body.ends_with("# EOF\n"))
+
+    // OpenMetrics + gzip together
+    let om_gz = http.Headers.new()
+    om_gz.set("Accept", "application/openmetrics-text;version=1.0.0")
+    om_gz.set("Accept-Encoding", "gzip")
+    let res_gz = http.get("http://127.0.0.1:19791/metrics", http.Options { headers: om_gz, decompress: false }) !!
+    assert((res_gz.headers.get("content-type") ! "") == metrics.OPENMETRICS_CONTENT_TYPE)
+    assert((res_gz.headers.get("content-encoding") ! "") == "gzip")
+    let body = compress.gunzip(res_gz.body) !!
+    assert(body.ends_with("# EOF\n"))
+
+    // text/plain higher priority than openmetrics -> Prometheus 0.0.4
+    let pref_prom = http.Headers.new()
+    pref_prom.set("Accept", "application/openmetrics-text;q=0.2, text/plain;q=0.9")
+    let res_pref = http.get("http://127.0.0.1:19791/metrics", http.Options { headers: pref_prom }) !!
+    assert((res_pref.headers.get("content-type") ! "") == metrics.CONTENT_TYPE)
+
+    server.shutdown()
+    await running !!
+}

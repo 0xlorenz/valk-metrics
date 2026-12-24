@@ -2,22 +2,29 @@ use valk.compress
 use valk.http
 use valk.time
 
-/// The `Content-Type` of the text exposition format.
+/// The `Content-Type` of the Prometheus text exposition format 0.0.4.
 + value CONTENT_TYPE ("text/plain; version=0.0.4; charset=utf-8")
+/// The `Content-Type` of the OpenMetrics 1.0 text exposition format.
++ value OPENMETRICS_CONTENT_TYPE ("application/openmetrics-text; version=1.0.0; charset=utf-8")
+
+// Default byte-size buckets for optional HTTP request/response size histograms (100 B to 100 MiB)
+value DEFAULT_SIZE_BUCKETS (.{ 100.0, 1024.0, 10240.0, 102400.0, 1048576.0, 10485760.0, 104857600.0 })
 
 /// Returns an HTTP handler that answers with the metrics of `registry`, the default
 /// registry when not given.
 ///
 /// When `gzip` is `true` (the default) and the client sends `Accept-Encoding: gzip`, the
 /// response body is gzip-compressed with `Content-Encoding: gzip`.
+/// When `format` is `null` (the default), negotiates OpenMetrics 1.0 vs Prometheus 0.0.4
+/// from the request's `Accept` header (defaulting to Prometheus 0.0.4).
 ///
 /// ```valk
 /// router.add("GET", "/metrics", metrics.handler())
 /// ```
-+ fn handler(registry: ?atomic Registry (null), gzip: bool (true)) atomic fn(http.Request)(http.Response) {
++ fn handler(registry: ?atomic Registry (null), gzip: bool (true), format: ?Format (null)) atomic fn(http.Request)(http.Response) {
     let r = registry ?? default_registry
     return fn(req: http.Request) http.Response {
-        return metrics_response(r, req, gzip)
+        return metrics_response(r, req, gzip, format)
     }
 }
 
@@ -31,9 +38,12 @@ use valk.time
 /// default registry when not given). Requests for `path` are not counted; an empty `path`
 /// serves no metrics.
 ///
-/// Pass `route` to attach a bounded route label (for example, a normalized route pattern
-/// rather than a raw path with user IDs) as the `route` label. When `gzip` is `true` (the
-/// default), responses to `path` negotiate gzip encoding via `Accept-Encoding`.
+/// Optional settings:
+/// - `route`: callback returning a bounded route label (e.g. `"/users/:id"`).
+/// - `format`: force `Format.prometheus` or `Format.openmetrics`, or `null` to negotiate via `Accept`.
+/// - `skip`: callback returning `true` for requests that should bypass instrumentation (e.g. `/healthz`).
+/// - `measure_sizes`: when `true`, also records `<prefix>http_request_size_bytes` and
+///   `<prefix>http_response_size_bytes` histograms.
 ///
 /// ```valk
 /// server.add_middleware(metrics.middleware())
@@ -44,7 +54,10 @@ use valk.time
     buckets: ?Array[f64] (null),
     gzip: bool (true),
     prefix: String (""),
-    route: ?atomic fn(http.Request)(String) (null)
+    route: ?atomic fn(http.Request)(String) (null),
+    format: ?Format (null),
+    skip: ?atomic fn(http.Request)(bool) (null),
+    measure_sizes: bool (false)
 ) atomic fn(http.Request, atomic fn(http.Request)(http.Response))(http.Response) {
     let r = registry ?? default_registry
     let labels = isset(route) ? Array[String]{ "method", "status", "route" } : Array[String]{ "method", "status" }
@@ -54,78 +67,87 @@ use valk.time
     let requests = r.get_or_create_counter(req_name, "HTTP requests answered, by method and status code.", labels) ! panic(metrics_error_message(req_name, E))
     let durations = r.get_or_create_histogram(dur_name, "Time spent answering HTTP requests, by method and status code.", labels, buckets) ! panic(metrics_error_message(dur_name, E))
     let in_flight = r.get_or_create_gauge(flt_name, "Current number of HTTP requests being served.") ! panic(metrics_error_message(flt_name, E))
+    let req_sizes: ?atomic Histogram = null
+    let res_sizes: ?atomic Histogram = null
+    if measure_sizes {
+        let req_sz_name = prefix + "http_request_size_bytes"
+        let res_sz_name = prefix + "http_response_size_bytes"
+        req_sizes = r.get_or_create_histogram(req_sz_name, "HTTP request body sizes in bytes.", labels, DEFAULT_SIZE_BUCKETS) ! panic(metrics_error_message(req_sz_name, E))
+        res_sizes = r.get_or_create_histogram(res_sz_name, "HTTP response body sizes in bytes.", labels, DEFAULT_SIZE_BUCKETS) ! panic(metrics_error_message(res_sz_name, E))
+    }
     let serve: atomic String = path
     return fn(req: http.Request, next: atomic fn(http.Request)(http.Response)) http.Response {
         if serve.bytes > 0 && req.path == serve && (req.method == "GET" || req.method == "HEAD") {
-            return metrics_response(r, req, gzip)
+            return metrics_response(r, req, gzip, format)
+        }
+        if isset(skip) && skip(req) {
+            return next(req)
         }
         in_flight.inc()
+        defer in_flight.dec()
         let start = time.mono_ns()
         let res = next(req)
-        in_flight.dec()
         let method = method_label(req.method)
         let status = status_label(res.status)
         if isset(route) {
             let rlabel = route(req)
-            requests.with(.{ method, status, rlabel }).inc()
-            durations.with(.{ method, status, rlabel }).observe_since(start)
+            let lv: [String x 3] = .{ method, status, rlabel }
+            requests.with(lv).inc()
+            durations.with(lv).observe_since(start)
+            if isset(req_sizes) : req_sizes.with(lv).observe(req.body.bytes.to(f64))
+            if isset(res_sizes) : res_sizes.with(lv).observe(res.body.bytes.to(f64))
         } else {
-            requests.with(.{ method, status }).inc()
-            durations.with(.{ method, status }).observe_since(start)
+            let lv: [String x 2] = .{ method, status }
+            requests.with(lv).inc()
+            durations.with(lv).observe_since(start)
+            if isset(req_sizes) : req_sizes.with(lv).observe(req.body.bytes.to(f64))
+            if isset(res_sizes) : res_sizes.with(lv).observe(res.body.bytes.to(f64))
         }
         return res
     }
 }
 
-fn metrics_response(r: atomic Registry, req: http.Request, gzip: bool) http.Response {
+fn metrics_response(r: atomic Registry, req: http.Request, gzip: bool, forced_format: ?Format) http.Response {
+    let fmt = forced_format ?? negotiate_format((req.header("accept") ! "").view())
+    let ct = fmt == Format.openmetrics ? OPENMETRICS_CONTENT_TYPE : CONTENT_TYPE
     let buf = ByteBuffer.new(4096)
-    r.write_buffer(buf)
+    r.write_buffer(buf, fmt)
     if gzip {
         let ae = req.header("accept-encoding") ! ""
-        if accepts_gzip(ae) {
+        if accepts_gzip(ae.view()) {
             let compressed = compress.gzip(buf.view(0, buf.length))
-            let res = http.Response.new(compressed, 200, CONTENT_TYPE)
+            let res = http.Response.new(compressed, 200, ct)
             res.set_header("Content-Encoding", "gzip")
             res.set_header("Vary", "Accept-Encoding")
             return res
         }
-        let res = http.Response.new(buffer_result(buf), 200, CONTENT_TYPE)
+        let res = http.Response.new(buffer_result(buf), 200, ct)
         res.set_header("Vary", "Accept-Encoding")
         return res
     }
-    return http.Response.new(buffer_result(buf), 200, CONTENT_TYPE)
+    return http.Response.new(buffer_result(buf), 200, ct)
 }
 
-// Parses an RFC 9110 Accept-Encoding header to decide whether gzip is acceptable.
-fn accepts_gzip(header: String) bool {
-    if header.bytes == 0 : return false
+// Zero-allocation RFC 9110 Accept-Encoding parser for gzip negotiation.
+fn accepts_gzip(header: local &[u8]) bool {
+    if header.length == 0 : return false
     let gzip_seen = false
     let gzip_q: f64 = 0
     let star_seen = false
     let star_q: f64 = 0
-    each header.split(",") as raw_item {
-        let item = raw_item.trim()
-        if item.bytes == 0 : continue
-        let parts = item.split(";")
-        let coding = parts[0].trim().lower()
-        let q: f64 = 1.0
-        let i: uint = 1
-        while i < parts.length {
-            let param = parts[i].trim()
-            if param.bytes >= 2 && (param[0] == 'q' || param[0] == 'Q') {
-                let rest = param.range(1, param.bytes - 1).trim()
-                if rest.starts_with("=") {
-                    let qval = rest.range(1, rest.bytes - 1).trim().to_float() ! -1.0
-                    if qval >= 0.0 && qval <= 1.0 : q = qval
-                    else : q = 0.0
-                }
-            }
-            i++
-        }
-        if coding == "gzip" || coding == "x-gzip" {
+    let pos: uint = 0
+    while pos < header.length {
+        let end = find_byte(header, pos, ',')
+        let item = trim_bytes(header.view(pos, end - pos))
+        pos = end < header.length ? end + 1 : header.length
+        if item.length == 0 : continue
+        let semi = find_byte(item, 0, ';')
+        let coding = trim_bytes(item.view(0, semi))
+        let q = parse_qvalue(item, semi)
+        if eq_ascii_ci(coding, "gzip".view()) || eq_ascii_ci(coding, "x-gzip".view()) {
             gzip_seen = true
             if q > gzip_q : gzip_q = q
-        } else if coding == "*" {
+        } else if coding.length == 1 && coding[0] == '*' {
             star_seen = true
             if q > star_q : star_q = q
         }
@@ -133,6 +155,109 @@ fn accepts_gzip(header: String) bool {
     if gzip_seen : return gzip_q > 0.0
     if star_seen : return star_q > 0.0
     return false
+}
+
+// Zero-allocation Accept header parser for OpenMetrics 1.0 vs Prometheus 0.0.4 negotiation.
+fn negotiate_format(accept: local &[u8]) Format {
+    if accept.length == 0 : return Format.prometheus
+    let om_q: f64 = -1.0
+    let prom_q: f64 = -1.0
+    let pos: uint = 0
+    while pos < accept.length {
+        let end = find_byte(accept, pos, ',')
+        let item = trim_bytes(accept.view(pos, end - pos))
+        pos = end < accept.length ? end + 1 : accept.length
+        if item.length == 0 : continue
+        let semi = find_byte(item, 0, ';')
+        let media = trim_bytes(item.view(0, semi))
+        let q = parse_qvalue(item, semi)
+        if eq_ascii_ci(media, "application/openmetrics-text".view()) {
+            if q > om_q : om_q = q
+        } else if eq_ascii_ci(media, "text/plain".view()) {
+            if q > prom_q : prom_q = q
+        }
+    }
+    if om_q > 0.0 && om_q >= prom_q : return Format.openmetrics
+    return Format.prometheus
+}
+
+fn parse_qvalue(item: local &[u8], semi: uint) f64 {
+    let q: f64 = 1.0
+    let p = semi
+    while p < item.length {
+        p++
+        let next = find_byte(item, p, ';')
+        let param = trim_bytes(item.view(p, next - p))
+        p = next
+        if param.length >= 2 && (param[0] == 'q' || param[0] == 'Q') {
+            let eq = find_byte(param, 1, '=')
+            if eq < param.length && trim_bytes(param.view(1, eq - 1)).length == 0 {
+                let raw = trim_bytes(param.view(eq + 1, param.length - eq - 1))
+                let parsed = parse_small_q(raw)
+                if parsed >= 0.0 && parsed <= 1.0 : q = parsed
+                else : q = 0.0
+            }
+        }
+    }
+    return q
+}
+
+// Parses RFC 9110 qvalue (`0`, `1`, `0.5`, `0.123`, `1.000`) with zero allocations; returns -1 on invalid.
+fn parse_small_q(bytes: local &[u8]) f64 {
+    if bytes.length == 0 : return -1.0
+    let whole: f64 = 0.0
+    let frac: f64 = 0.0
+    let div: f64 = 1.0
+    let seen_dot = false
+    let seen_digit = false
+    each bytes as ch {
+        if ch >= '0' && ch <= '9' {
+            seen_digit = true
+            let d = (ch - '0').to(f64)
+            if !seen_dot {
+                whole = whole * 10.0 + d
+                if whole > 1.0 : return -1.0
+            } else {
+                div *= 10.0
+                frac += d / div
+            }
+        } else if ch == '.' && !seen_dot {
+            seen_dot = true
+        } else {
+            return -1.0
+        }
+    }
+    if !seen_digit : return -1.0
+    let v = whole + frac
+    return v <= 1.0 ? v : -1.0
+}
+
+fn find_byte(data: local &[u8], start: uint, target: u8) uint {
+    let i = start
+    while i < data.length {
+        if data[i] == target : return i
+        i++
+    }
+    return data.length
+}
+
+fn trim_bytes(data: local &[u8]) local &[u8] {
+    let s: uint = 0
+    let e = data.length
+    while s < e && (data[s] == ' ' || data[s] == '\t' || data[s] == '\r' || data[s] == '\n') : s++
+    while e > s && (data[e - 1] == ' ' || data[e - 1] == '\t' || data[e - 1] == '\r' || data[e - 1] == '\n') : e--
+    return data.view(s, e - s)
+}
+
+fn eq_ascii_ci(a: local &[u8], b: local &[u8]) bool {
+    if a.length != b.length : return false
+    each a as ca, i {
+        let cb = b[i]
+        if ca >= 'A' && ca <= 'Z' : ca += 32
+        if cb >= 'A' && cb <= 'Z' : cb += 32
+        if ca != cb : return false
+    }
+    return true
 }
 
 // A fixed set, so clients cannot make a series per made-up method

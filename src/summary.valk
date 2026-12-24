@@ -1,0 +1,407 @@
+use valk.time
+
+/// Default quantiles emitted by a `Summary`: p50, p90, p95, and p99.
++ value DEFAULT_QUANTILES (.{ 0.5, 0.9, 0.95, 0.99 })
+/// Default sliding window duration for `Summary` quantiles (10 minutes in milliseconds).
++ value DEFAULT_SUMMARY_MAX_AGE_MS (600_000)
+/// Default number of time buckets dividing a `Summary` sliding window.
++ value DEFAULT_SUMMARY_AGE_BUCKETS (5)
+/// Default maximum samples retained per time bucket via Algorithm R reservoir sampling.
++ value DEFAULT_SUMMARY_MAX_SAMPLES (1024)
+
+// The series this thread looked up, by label hash and metric
+global summary_cache: HashMap[uint, atomic Summary] (.{})
+
+class ReservoirBucket {
+    samples: Array[f64] (.{})
+    seen: u64 (0)
+    start_ns: uint (0)
+}
+
+class SummaryWindow {
+    buckets: Array[ReservoirBucket]
+    head: uint (0)
+    max_age_ns: uint
+    bucket_ns: uint
+    max_samples: uint
+    rng: u64 (0x9e3779b97f4a7c15)
+
+    fn next_rand() u64 {
+        let x = this.rng
+        x ^= x << 13
+        x ^= x >> 7
+        x ^= x << 17
+        this.rng = x
+        return x
+    }
+
+    fn rotate(now: uint) {
+        if this.max_age_ns == 0 || this.buckets.length == 0 : return
+        let head_b = this.buckets[this.head]
+        if head_b.start_ns == 0 {
+            head_b.start_ns = now
+            return
+        }
+        if now <= head_b.start_ns : return
+        let elapsed = now - head_b.start_ns
+        if elapsed < this.bucket_ns : return
+        let steps = elapsed / this.bucket_ns
+        let n = this.buckets.length
+        if steps >= n {
+            each this.buckets as b {
+                b.samples.clear()
+                b.seen = 0
+                b.start_ns = 0
+            }
+            this.head = 0
+            this.buckets[0].start_ns = now
+            return
+        }
+        let base_start = head_b.start_ns
+        each 0..steps as s {
+            this.head = (this.head + 1) % n
+            let b = this.buckets[this.head]
+            b.samples.clear()
+            b.seen = 0
+            b.start_ns = base_start + (s + 1) * this.bucket_ns
+        }
+    }
+
+    fn add(value: f64, now: uint) {
+        // Skip NaN from quantile reservoir so sorting always has a strict weak ordering
+        if value != value : return
+        this.rotate(now)
+        let b = this.buckets[this.head]
+        if b.start_ns == 0 : b.start_ns = now
+        b.seen++
+        if b.samples.length < this.max_samples {
+            b.samples.append(value)
+        } else if this.max_samples > 0 {
+            let slot = (this.next_rand() % b.seen).to(uint)
+            if slot < this.max_samples : b.samples[slot] = value
+        }
+    }
+
+    fn clear() {
+        each this.buckets as b {
+            b.samples.clear()
+            b.seen = 0
+            b.start_ns = 0
+        }
+        this.head = 0
+    }
+}
+
+fn copy_window_samples(w: atomic Lock[SummaryWindow], now: uint, out: Array[f64]) {
+    lock w as win {
+        win.rotate(now)
+        let total: uint = 0
+        let max_age = win.max_age_ns
+        each win.buckets as b {
+            if b.samples.length == 0 : continue
+            if max_age > 0 && b.start_ns > 0 && now > b.start_ns && (now - b.start_ns) >= max_age : continue
+            total += b.samples.length
+        }
+        if total == 0 : return
+        out.increase_size(total)
+        each win.buckets as b {
+            if b.samples.length == 0 : continue
+            if max_age > 0 && b.start_ns > 0 && now > b.start_ns && (now - b.start_ns) >= max_age : continue
+            each b.samples as v : out.append(v)
+        }
+    }
+}
+
+fn new_summary_window(desc: atomic Desc) atomic Lock[SummaryWindow] {
+    let n = desc.max_age_ns == 0 ? 1 : (desc.age_buckets > 0 ? desc.age_buckets : 1)
+    let buckets = Array[ReservoirBucket].new(n)
+    each 0..n as i : buckets.append(ReservoirBucket {})
+    let bns = desc.max_age_ns > 0 ? (desc.max_age_ns / n) : 0
+    if desc.max_age_ns > 0 && bns == 0 : bns = 1
+    let w = SummaryWindow {
+        buckets: buckets
+        max_age_ns: desc.max_age_ns
+        bucket_ns: bns
+        max_samples: desc.max_samples > 0 ? desc.max_samples : DEFAULT_SUMMARY_MAX_SAMPLES
+        rng: (time.mono_ns().to(u64) ^ (desc.id.to(u64) * 0x9e3779b97f4a7c15)) | 1
+    }
+    let l: atomic Lock[SummaryWindow] = Lock[SummaryWindow].new(w) ! panic("Cannot create summary lock")
+    return l
+}
+
+/// Tracks streaming sliding-window quantiles (such as p50, p90, p95, p99) alongside total
+/// observation count and sum.
+///
+/// Made with `metrics.summary` or `Registry.summary`. Uses time-bucketed reservoir
+/// sampling with strictly bounded memory per series. `_count` and `_sum` are cumulative
+/// over the lifetime of the series, while quantiles reflect observations within the
+/// configured sliding window (`max_age_ms`).
+///
+/// ```valk
+/// shared rpc_dur: atomic metrics.Summary (metrics.summary("app_rpc_seconds", "RPC latency."))
+///
+/// let timer = rpc_dur.start_timer()
+/// defer timer.observe()
+/// ```
++ class Summary is Collector {
+    desc: atomic Desc
+    children: ?atomic Lock[Children[Summary]] (null)
+    labels: &[String] ([String]{})
+    removed: u8 (0)
+    window: ?atomic Lock[SummaryWindow] (null)
+    pad: [u64 x 8] (@undefined)
+    obs_count: u64 (0)
+    obs_total: f64 (0)
+    pad_after: [u64 x 8] (@undefined)
+
+    /// Records one observation.
+    + fn observe(value: f64) {
+        if isset(this.children) : no_labels(this.desc)
+        atomic(this.obs_count + 1)
+        atomic(this.obs_total + value)
+        let w = this.window
+        if isset(w) && this.desc.quantiles.length > 0 {
+            let now = this.desc.max_age_ns > 0 ? time.mono_ns() : 0
+            lock w as win {
+                win.add(value, now)
+            }
+        }
+    }
+
+    /// Records the seconds since `start_ns`, a reading of `time.mono_ns()`.
+    ///
+    /// Clamps to `0.0` if `start_ns` is in the future.
+    + fn observe_since(start_ns: uint) {
+        let now = time.mono_ns()
+        let elapsed = now > start_ns ? (now - start_ns).to(f64) / 1e9 : 0.0
+        this.observe(elapsed)
+    }
+
+    /// Starts a monotonic `Timer` that records elapsed seconds into this summary when
+    /// `timer.observe()` is called.
+    + fn start_timer() Timer {
+        if isset(this.children) : no_labels(this.desc)
+        return Timer { start_ns: time.mono_ns(), summary: this }
+    }
+
+    /// Runs `work`, observes its elapsed duration in seconds, and returns the duration
+    /// without allocating a closure.
+    + fn time(work: local fn()()) f64 {
+        let timer = this.start_timer()
+        defer timer.observe()
+        work()
+        return timer.observe()
+    }
+
+    /// Returns the total number of observations.
+    + fn count() u64 {
+        if isset(this.children) : no_labels(this.desc)
+        return atomic_load(this.obs_count)
+    }
+
+    /// Returns the sum of all observations.
+    + fn sum() f64 {
+        if isset(this.children) : no_labels(this.desc)
+        return atomic_load(this.obs_total)
+    }
+
+    /// Computes quantile `q` (in `[0.0, 1.0]`) over the active sliding window.
+    ///
+    /// Returns `NaN` if the window has no observations or `q` is outside `[0.0, 1.0]`.
+    + fn quantile(q: f64) f64 {
+        if isset(this.children) : no_labels(this.desc)
+        if !(q >= 0.0 && q <= 1.0) : return 0.0 / 0.0
+        let w = this.window
+        if !isset(w) : return 0.0 / 0.0
+        let now = this.desc.max_age_ns > 0 ? time.mono_ns() : 0
+        let samples = Array[f64].new()
+        copy_window_samples(w, now, samples)
+        if samples.length == 0 : return 0.0 / 0.0
+        sort_f64(samples)
+        return calc_quantile(samples, q)
+    }
+
+    /// Returns the series for these label values, one for each label name in order, and
+    /// creates it on first use.
+    + fn with(values: local &[String]) atomic Summary {
+        return find_child[Summary](summary_cache, this.children, this.desc, values)
+    }
+
+    /// Fallible version of `with`; throws `MetricsError` instead of panicking.
+    + fn try_with(values: local &[String]) atomic Summary !MetricsError {
+        return try_find_child[Summary](summary_cache, this.children, this.desc, values) !>
+    }
+
+    /// Removes the labeled series for `values`, returning `true` if it existed.
+    + fn remove(values: local &[String]) bool {
+        return remove_child[Summary](summary_cache, this.children, this.desc, values)
+    }
+
+    /// Removes all labeled series from a labeled metric. Panics on an unlabeled metric
+    /// or child series.
+    + fn clear() {
+        reset_children[Summary](summary_cache, this.children, this.desc)
+    }
+
+    /// On a labeled parent metric, removes all labeled series; on an unlabeled summary or
+    /// child series, zeroes count, sum, and sliding window samples.
+    + fn reset() {
+        if isset(this.children) {
+            reset_children[Summary](summary_cache, this.children, this.desc)
+            return
+        }
+        atomic_store(this.obs_count, 0)
+        atomic_store(this.obs_total, 0.0)
+        let w = this.window
+        if isset(w) {
+            lock w as win {
+                win.clear()
+            }
+        }
+    }
+
+    /// Returns the number of active series (1 for an unlabeled summary or child series).
+    + fn series_count() uint {
+        return count_series[Summary](this.children)
+    }
+
+    fn is_removed() bool {
+        return atomic_load(this.removed) != 0
+    }
+
+    fn mark_removed() {
+        atomic_store(this.removed, 1)
+    }
+
+    static fn new_child(desc: atomic Desc, labels: &[String]) Summary {
+        return Summary { desc: desc, labels: labels, window: new_summary_window(desc) }
+    }
+
+    /// Writes this summary and all of its series to `out`.
+    + fn collect(out: Encoder) {
+        out.write_header(this.desc)
+        let children = this.children
+        if !isset(children) {
+            this.write_series(out)
+            return
+        }
+        let list = Array[atomic Summary].new()
+        lock children as c {
+            list.increase_size(c.list.length)
+            each c.list as child : list.append(child)
+        }
+        each list as child : child.write_series(out)
+    }
+
+    fn write_series(out: Encoder) {
+        let desc = this.desc
+        let qs = desc.quantiles
+        if qs.length > 0 {
+            let samples = Array[f64].new()
+            let w = this.window
+            if isset(w) {
+                let now = desc.max_age_ns > 0 ? time.mono_ns() : 0
+                copy_window_samples(w, now, samples)
+            }
+            if samples.length > 0 : sort_f64(samples)
+            each qs as q, i {
+                let v = samples.length > 0 ? calc_quantile(samples, q) : (0.0 / 0.0)
+                out.write_sample(desc.name, "", desc, this.labels, "quantile", desc.quantile_texts[i], v)
+            }
+        }
+        out.write_sample(desc.name, "_sum", desc, this.labels, "", "", atomic_load(this.obs_total))
+        out.write_sample_u64(desc.name, "_count", desc, this.labels, "", "", atomic_load(this.obs_count))
+    }
+}
+
+fn check_quantiles_checked(quantiles: local &[f64]) Array[f64] !MetricsError {
+    let list = Array[f64].new(quantiles.length)
+    each quantiles as q, i {
+        if !(q >= 0.0 && q <= 1.0) : throw .invalid_quantiles
+        each quantiles as other, j {
+            if j < i && q == other : throw .invalid_quantiles
+        }
+        list.append(q)
+    }
+    // Sort quantiles ascending for deterministic exposition
+    sort_f64(list)
+    return list
+}
+
+fn calc_quantile(sorted: Array[f64], q: f64) f64 {
+    let n = sorted.length
+    if n == 0 : return 0.0 / 0.0
+    if n == 1 : return sorted[0]
+    if q <= 0.0 : return sorted[0]
+    if q >= 1.0 : return sorted[n - 1]
+    let pos = q * (n - 1).to(f64)
+    let lo = pos.to(uint)
+    if lo + 1 >= n : return sorted[n - 1]
+    let frac = pos - lo.to(f64)
+    return sorted[lo] + frac * (sorted[lo + 1] - sorted[lo])
+}
+
+// Fast iterative quicksort with insertion sort cutoff for small partitions
+fn sort_f64(arr: Array[f64]) {
+    if arr.length < 2 : return
+    let stack = Array[uint].new(64)
+    stack.append(0)
+    stack.append(arr.length - 1)
+    while stack.length >= 2 {
+        let hi = stack.pop_last() ! break
+        let lo = stack.pop_last() ! break
+        if hi <= lo : continue
+        if hi - lo <= 16 {
+            let i = lo + 1
+            while i <= hi {
+                let key = arr[i]
+                let j = i
+                while j > lo && arr[j - 1] > key {
+                    arr[j] = arr[j - 1]
+                    j--
+                }
+                arr[j] = key
+                i++
+            }
+            continue
+        }
+        // Median-of-three pivot
+        let mid = lo + (hi - lo) / 2
+        if arr[mid] < arr[lo] {
+            let t = arr[lo]
+            arr[lo] = arr[mid]
+            arr[mid] = t
+        }
+        if arr[hi] < arr[lo] {
+            let t = arr[lo]
+            arr[lo] = arr[hi]
+            arr[hi] = t
+        }
+        if arr[hi] < arr[mid] {
+            let t = arr[mid]
+            arr[mid] = arr[hi]
+            arr[hi] = t
+        }
+        let pivot = arr[mid]
+        let i = lo
+        let j = hi
+        while true {
+            while arr[i] < pivot : i++
+            while arr[j] > pivot : j--
+            if i >= j : break
+            let t = arr[i]
+            arr[i] = arr[j]
+            arr[j] = t
+            i++
+            j--
+        }
+        if j > lo {
+            stack.append(lo)
+            stack.append(j)
+        }
+        if j + 1 < hi {
+            stack.append(j + 1)
+            stack.append(hi)
+        }
+    }
+}

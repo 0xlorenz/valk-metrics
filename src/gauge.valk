@@ -3,6 +3,26 @@ use valk.time
 // The series this thread looked up, by label hash and metric
 global gauge_cache: HashMap[uint, atomic Gauge] (.{})
 
+/// Guard returned by `Gauge.track_in_progress()` that decrements the gauge when `finish()`
+/// is called.
+///
+/// Designed for use with `defer`:
+/// ```valk
+/// let guard = in_flight.track_in_progress()
+/// defer guard.finish()
+/// ```
++ class InProgressGuard {
+    gauge: Gauge
+    done: bool (false)
+
+    /// Decrements the tracked gauge once. Subsequent calls are no-ops.
+    + fn finish() {
+        if this.done : return
+        this.done = true
+        this.gauge.dec()
+    }
+}
+
 /// A value that goes up and down, such as connections in use or items in a queue.
 ///
 /// Made with `metrics.gauge` or `Registry.gauge`. All methods are safe to call from any
@@ -28,7 +48,7 @@ global gauge_cache: HashMap[uint, atomic Gauge] (.{})
     /// Sets the value.
     + fn set(value: f64) {
         if isset(this.children) : no_labels(this.desc)
-        this.current = value
+        atomic_store(this.current, value)
     }
 
     /// Adds 1.
@@ -57,10 +77,27 @@ global gauge_cache: HashMap[uint, atomic Gauge] (.{})
         this.set(time.unix_ns().to(f64) / 1e9)
     }
 
+    /// Increments the gauge now and returns an `InProgressGuard` that decrements it on
+    /// `finish()`. Use with `defer guard.finish()`.
+    + fn track_in_progress() InProgressGuard {
+        if isset(this.children) : no_labels(this.desc)
+        this.inc()
+        return InProgressGuard { gauge: this }
+    }
+
+    /// Increments the gauge while `work` runs, decrementing it on exit without allocating
+    /// a closure.
+    + fn track(work: local fn()()) {
+        if isset(this.children) : no_labels(this.desc)
+        this.inc()
+        defer this.dec()
+        work()
+    }
+
     /// Returns the current value.
     + fn value() f64 {
         if isset(this.children) : no_labels(this.desc)
-        return this.current
+        return atomic_load(this.current)
     }
 
     /// Returns the series for these label values, one for each label name in order, and
@@ -86,10 +123,20 @@ global gauge_cache: HashMap[uint, atomic Gauge] (.{})
         return remove_child[Gauge](gauge_cache, this.children, this.desc, values)
     }
 
-    /// Removes all labeled series from this metric, freeing their memory and cardinality
-    /// slots. Panics on an unlabeled metric or a child series.
-    + fn reset() {
+    /// Removes all labeled series from a labeled metric, freeing their memory and
+    /// cardinality slots. Panics on an unlabeled metric or a child series.
+    + fn clear() {
         reset_children[Gauge](gauge_cache, this.children, this.desc)
+    }
+
+    /// On a labeled parent metric, removes all labeled series; on an unlabeled gauge or
+    /// child series, resets its value to 0.
+    + fn reset() {
+        if isset(this.children) {
+            reset_children[Gauge](gauge_cache, this.children, this.desc)
+            return
+        }
+        atomic_store(this.current, 0.0)
     }
 
     /// Returns the number of active series (1 for an unlabeled gauge or child series).
@@ -114,7 +161,7 @@ global gauge_cache: HashMap[uint, atomic Gauge] (.{})
         out.write_header(this.desc)
         let children = this.children
         if !isset(children) {
-            out.write_sample(this.desc.name, "", this.desc, this.labels, "", "", this.current)
+            out.write_sample(this.desc.name, "", this.desc, this.labels, "", "", atomic_load(this.current))
             return
         }
         let list = Array[atomic Gauge].new()
@@ -123,7 +170,7 @@ global gauge_cache: HashMap[uint, atomic Gauge] (.{})
             each c.list as child : list.append(child)
         }
         each list as child {
-            out.write_sample(this.desc.name, "", this.desc, child.labels, "", "", child.current)
+            out.write_sample(this.desc.name, "", this.desc, child.labels, "", "", atomic_load(child.current))
         }
     }
 }

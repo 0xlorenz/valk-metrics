@@ -2,6 +2,102 @@ use valk.crypto
 use valk.http
 use valk.url
 
+/// Authentication credentials for Prometheus Pushgateway requests.
++ union PushAuth {
+    /// HTTP Basic authentication (`Authorization: Basic <base64(user:pass)>`).
+    basic(String, String)
+    /// HTTP Bearer token authentication (`Authorization: Bearer <token>`).
+    bearer(String)
+}
+
+/// Reusable client for pushing or deleting metrics on a Prometheus Pushgateway.
+///
+/// ```valk
+/// let pusher = metrics.Pusher.new("http://pushgateway:9091", "nightly_job", r)
+///     .grouping("instance", "worker-1")
+///     .bearer_auth("secret")
+/// pusher.push() !!
+/// ```
++ class Pusher {
+    - base_url: String
+    - job: String
+    - reg: atomic Registry
+    - group_labels: Map[String] (.{})
+    - extra_headers: ?http.Headers (null)
+    - auth: ?PushAuth (null)
+    - timeout_ms: uint (10000)
+    - fmt: Format (Format.prometheus)
+
+    /// Creates a new `Pusher` targeting `base_url` for `job` and `registry` (the default
+    /// registry when `null`).
+    + static fn new(base_url: String, job: String, registry: ?atomic Registry (null)) Pusher {
+        return Pusher {
+            base_url: base_url
+            job: job
+            reg: registry ?? default_registry
+        }
+    }
+
+    /// Adds or replaces a Pushgateway grouping key label and returns `this`.
+    + fn grouping(name: String, value: String) Pusher {
+        this.group_labels.set(name, value)
+        return this
+    }
+
+    /// Configures HTTP Basic authentication and returns `this`.
+    + fn basic_auth(username: String, password: String) Pusher {
+        this.auth = PushAuth.basic(username, password)
+        return this
+    }
+
+    /// Configures HTTP Bearer token authentication and returns `this`.
+    + fn bearer_auth(token: String) Pusher {
+        this.auth = PushAuth.bearer(token)
+        return this
+    }
+
+    /// Adds a custom HTTP header sent with every Pushgateway request and returns `this`.
+    + fn header(name: String, value: String) Pusher {
+        let h = this.extra_headers
+        if !isset(h) {
+            h = http.Headers.new()
+            this.extra_headers = h
+        }
+        h.set(name, value)
+        return this
+    }
+
+    /// Sets the HTTP request timeout in milliseconds and returns `this`.
+    + fn timeout(timeout_ms: uint) Pusher {
+        this.timeout_ms = timeout_ms
+        return this
+    }
+
+    /// Sets the exposition format (`Format.prometheus` or `Format.openmetrics`) and returns `this`.
+    + fn format(fmt: Format) Pusher {
+        this.fmt = fmt
+        return this
+    }
+
+    /// Replaces all metrics in this group on the Pushgateway (`PUT`).
+    + fn push() !PushError {
+        let g: ?Map[String] = this.group_labels.length > 0 ? this.group_labels : null
+        send_push("PUT", this.base_url, this.job, this.reg, g, this.extra_headers, this.timeout_ms, this.auth, this.fmt) !>
+    }
+
+    /// Adds or updates metrics in this group on the Pushgateway without deleting others (`POST`).
+    + fn push_add() !PushError {
+        let g: ?Map[String] = this.group_labels.length > 0 ? this.group_labels : null
+        send_push("POST", this.base_url, this.job, this.reg, g, this.extra_headers, this.timeout_ms, this.auth, this.fmt) !>
+    }
+
+    /// Deletes this metric group from the Pushgateway (`DELETE`).
+    + fn delete() !PushError {
+        let g: ?Map[String] = this.group_labels.length > 0 ? this.group_labels : null
+        delete_pushed(this.base_url, this.job, g, this.extra_headers, this.timeout_ms, this.auth) !>
+    }
+}
+
 /// Pushes all metrics of `registry` (the default registry when `null`) to a Prometheus
 /// Pushgateway at `base_url` under `job` and optional `grouping` labels, replacing any
 /// previously pushed metrics in that group (`PUT`).
@@ -14,9 +110,11 @@ use valk.url
     registry: ?atomic Registry (null),
     grouping: ?Map[String] (null),
     headers: ?http.Headers (null),
-    timeout_ms: uint (10000)
+    timeout_ms: uint (10000),
+    auth: ?PushAuth (null),
+    format: Format (Format.prometheus)
 ) !PushError {
-    send_push("PUT", base_url, job, registry ?? default_registry, grouping, headers, timeout_ms) !>
+    send_push("PUT", base_url, job, registry ?? default_registry, grouping, headers, timeout_ms, auth, format) !>
 }
 
 /// Pushes all metrics of `registry` (the default registry when `null`) to a Prometheus
@@ -28,9 +126,11 @@ use valk.url
     registry: ?atomic Registry (null),
     grouping: ?Map[String] (null),
     headers: ?http.Headers (null),
-    timeout_ms: uint (10000)
+    timeout_ms: uint (10000),
+    auth: ?PushAuth (null),
+    format: Format (Format.prometheus)
 ) !PushError {
-    send_push("POST", base_url, job, registry ?? default_registry, grouping, headers, timeout_ms) !>
+    send_push("POST", base_url, job, registry ?? default_registry, grouping, headers, timeout_ms, auth, format) !>
 }
 
 /// Deletes the metric group for `job` and optional `grouping` labels from a Prometheus
@@ -40,11 +140,18 @@ use valk.url
     job: String,
     grouping: ?Map[String] (null),
     headers: ?http.Headers (null),
-    timeout_ms: uint (10000)
+    timeout_ms: uint (10000),
+    auth: ?PushAuth (null)
 ) !PushError {
     let target = build_push_url(base_url, job, grouping) !>
+    let req_headers = copy_headers(headers)
+    if isset(auth) {
+        let h = req_headers ?? http.Headers.new()
+        apply_auth(h, auth)
+        req_headers = h
+    }
     let opts = http.Options {
-        headers: copy_headers(headers)
+        headers: req_headers
         timeout_ms: timeout_ms
     }
     let res = http.request("DELETE", target, opts) !>
@@ -58,18 +165,33 @@ fn send_push(
     registry: atomic Registry,
     grouping: ?Map[String],
     headers: ?http.Headers,
-    timeout_ms: uint
+    timeout_ms: uint,
+    auth: ?PushAuth,
+    format: Format
 ) !PushError {
     let target = build_push_url(base_url, job, grouping) !>
     let req_headers = copy_headers(headers) ?? http.Headers.new()
-    req_headers.set("Content-Type", CONTENT_TYPE)
+    let ct = format == Format.openmetrics ? OPENMETRICS_CONTENT_TYPE : CONTENT_TYPE
+    req_headers.set("Content-Type", ct)
+    if isset(auth) : apply_auth(req_headers, auth)
     let opts = http.Options {
-        body: registry.text()
+        body: registry.encode(format)
         headers: req_headers
         timeout_ms: timeout_ms
     }
     let res = http.request(method, target, opts) !>
     if res.status < 200 || res.status >= 300 : throw .status(res.status.to(uint))
+}
+
+fn apply_auth(headers: http.Headers, auth: PushAuth) {
+    match auth {
+        .basic(user, pass) => {
+            headers.set("Authorization", "Basic " + crypto.base64_encode(user + ":" + pass))
+        }
+        .bearer(token) => {
+            headers.set("Authorization", "Bearer " + token)
+        }
+    }
 }
 
 fn copy_headers(headers: ?http.Headers) ?http.Headers {

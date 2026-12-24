@@ -30,6 +30,18 @@ global counter_cache: HashMap[uint, atomic Counter] (.{})
         atomic(this.ints + 1)
     }
 
+    /// Adds 1 and attaches an OpenMetrics 1.0 exemplar with `exemplar_labels`.
+    ///
+    /// Panics on a labeled parent metric or invalid exemplar labels.
+    + fn inc_with_exemplar(exemplar_labels: Map[String]) {
+        this.try_add_with_exemplar(1.0, exemplar_labels) ! panic(metrics_error_message(this.desc.name, E))
+    }
+
+    /// Fallible version of `inc_with_exemplar`.
+    + fn try_inc_with_exemplar(exemplar_labels: Map[String]) !MetricsError {
+        this.try_add_with_exemplar(1.0, exemplar_labels) !>
+    }
+
     /// Adds `amount` directly on the atomic integer fast path without float conversion.
     ///
     /// Prefer this for high-frequency byte or item counters.
@@ -67,10 +79,26 @@ global counter_cache: HashMap[uint, atomic Counter] (.{})
         atomic(this.floats + amount)
     }
 
+    /// Adds `amount` and attaches an OpenMetrics 1.0 exemplar with `exemplar_labels`.
+    ///
+    /// Panics on a labeled parent metric, negative/NaN `amount`, or invalid exemplar labels.
+    + fn add_with_exemplar(amount: f64, exemplar_labels: Map[String]) {
+        this.try_add_with_exemplar(amount, exemplar_labels) ! panic(metrics_error_message(this.desc.name, E))
+    }
+
+    /// Fallible version of `add_with_exemplar`.
+    + fn try_add_with_exemplar(amount: f64, exemplar_labels: Map[String]) !MetricsError {
+        if isset(this.children) : throw .missing_labels
+        if !(amount >= 0) : throw .negative_counter
+        let ex = make_exemplar_checked(exemplar_labels, amount) !>
+        this.try_add(amount) !>
+        store_exemplar(this.desc, this.labels, 0, ex)
+    }
+
     /// Returns the current value.
     + fn value() f64 {
         if isset(this.children) : no_labels(this.desc)
-        return this.ints.to(f64) + this.floats
+        return atomic_load(this.ints).to(f64) + atomic_load(this.floats)
     }
 
     /// Returns the series for these label values, one for each label name in order, and
@@ -96,10 +124,22 @@ global counter_cache: HashMap[uint, atomic Counter] (.{})
         return remove_child[Counter](counter_cache, this.children, this.desc, values)
     }
 
-    /// Removes all labeled series from this metric, freeing their memory and cardinality
-    /// slots. Panics on an unlabeled metric or a child series.
-    + fn reset() {
+    /// Removes all labeled series from a labeled metric, freeing their memory and
+    /// cardinality slots. Panics on an unlabeled metric or a child series.
+    + fn clear() {
         reset_children[Counter](counter_cache, this.children, this.desc)
+    }
+
+    /// On a labeled parent metric, removes all labeled series; on an unlabeled counter
+    /// or child series, resets its value to 0.
+    + fn reset() {
+        if isset(this.children) {
+            reset_children[Counter](counter_cache, this.children, this.desc)
+            return
+        }
+        atomic_store(this.ints, 0)
+        atomic_store(this.floats, 0.0)
+        remove_exemplars_for(this.desc, this.labels)
     }
 
     /// Returns the number of active series (1 for an unlabeled counter or child series).
@@ -136,11 +176,14 @@ global counter_cache: HashMap[uint, atomic Counter] (.{})
     }
 
     fn write_series(out: Encoder) {
-        let f = this.floats
+        let name = out.is_openmetrics() ? ensure_total_suffix(this.desc.name) : this.desc.name
+        let ex = out.is_openmetrics() ? get_exemplar(this.desc, this.labels, 0) : null
+        let f = atomic_load(this.floats)
+        let i = atomic_load(this.ints)
         if f == 0 {
-            out.write_sample_u64(this.desc.name, "", this.desc, this.labels, "", "", this.ints)
+            out.write_sample_u64(name, "", this.desc, this.labels, "", "", i, ex)
         } else {
-            out.write_sample(this.desc.name, "", this.desc, this.labels, "", "", this.ints.to(f64) + f)
+            out.write_sample(name, "", this.desc, this.labels, "", "", i.to(f64) + f, ex)
         }
     }
 }
