@@ -14,7 +14,7 @@ vman install github.com/0xlorenz/valk-metrics
 
 ## Quick start
 
-```rust
+```v
 use metrics
 use valk.http
 
