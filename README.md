@@ -2,7 +2,7 @@
 
 Fast, lock-free Prometheus and OpenMetrics instrumentation for [Valk](https://valk-lang.dev) — counters, gauges, histograms, summaries, HTTP middleware, and Pushgateway support in pure Valk.
 
-**[Example](example/) · [API Reference](docs/api.md) · [Full API](docs/api-full.md)**
+**[API Reference](docs/api.md) · [Full API](docs/api-full.md)**
 
 ## Install
 
